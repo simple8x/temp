@@ -89,6 +89,27 @@ class TestLeaseHeartbeat(unittest.TestCase):
         self.assertEqual(calls, ["slow"])  # node chỉ chạy một lần
         store.close()
 
+    def test_same_worker_id_cannot_reenter_active_lease(self) -> None:
+        store = SQLiteStore(self.db)
+
+        async def slow(ctx: RunContext, inp: S) -> S:
+            await asyncio.sleep(0.35)
+            return S(value=1)
+
+        rt1 = self._runtime(store, "shared-worker", fn=slow)
+        rt2 = self._runtime(store, "shared-worker", fn=slow)
+
+        async def go():
+            task = asyncio.create_task(rt1.start("a", {}, run_id="r-same-owner"))
+            await asyncio.sleep(0.10)
+            with self.assertRaises(LeaseLost):
+                await rt2.resume_run("r-same-owner")
+            return await task
+
+        result = run(go())
+        self.assertEqual(result.status, RunStatus.COMPLETED)
+        store.close()
+
     def test_lease_takeover_after_expiry(self) -> None:
         store = SQLiteStore(self.db)
         store.create_run("r-old", "wf", 10, 1000, current_node="a")
@@ -184,6 +205,26 @@ class TestOutbox(unittest.TestCase):
         self.assertEqual(delivered[0]["payload"], {"value": 7})
         self.assertEqual(delivered[0]["idempotency_key"], f"{r2.run_id}:pub:0")
         self.assertEqual(delivered[0]["idempotency_key"], calls[0])
+
+    def test_outbox_reclaims_expired_claim_and_fences_old_worker(self) -> None:
+        self.store.enqueue_outbox("run-claim", "publish", "idem-claim", {"value": 9})
+        first = self.store.claim_outbox(lease_sec=60)
+        self.assertEqual(len(first), 1)
+        old_token = first[0]["claim_token"]
+
+        stale = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+        self.store.conn.execute(
+            "UPDATE run_outbox SET updated_at = ? WHERE outbox_id = ?",
+            (stale, first[0]["outbox_id"]),
+        )
+
+        second = self.store.claim_outbox(lease_sec=60)
+        self.assertEqual(len(second), 1)
+        new_token = second[0]["claim_token"]
+        self.assertNotEqual(old_token, new_token)
+        self.assertFalse(self.store.mark_outbox_done(first[0]["outbox_id"], old_token))
+        self.assertTrue(self.store.mark_outbox_done(second[0]["outbox_id"], new_token))
+        self.assertEqual(self.store.list_outbox()[0]["status"], "DONE")
 
     def test_outbox_handler_failure_returns_to_pending(self) -> None:
         async def pub(ctx: RunContext, inp: S) -> S:
