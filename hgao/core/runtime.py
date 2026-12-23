@@ -364,7 +364,7 @@ class GraphRuntime:
                     "error_detail": {"error": f"Gate '{node_name}' rejected", "payload": validated_payload},
                 },
                 expect_run_status=RunStatus.SUSPENDED,
-                **({"expect_lease_owner": self.worker_id} if self._supports("acquire_lease") and (run_row.get("lease_owner") == self.worker_id) else {}),
+                **({"expect_lease_owner": self._lease_owner} if self._supports("acquire_lease") and self._lease_owner and (run_row.get("lease_owner") == self._lease_owner) else {}),
             )
             if not ok:
                 raise ValueError(f"Gate '{gate_id}' was already resolved concurrently")
@@ -388,7 +388,7 @@ class GraphRuntime:
             run_fields={"status": RunStatus.RUNNING, "current_node": node_name, "resume_ttl_at": None},
             checkpoint={"node_name": f"{node_name}:gate_approved", "state_patch": patch, "is_snapshot": False},
             expect_run_status=RunStatus.SUSPENDED,
-            **({"expect_lease_owner": self.worker_id} if self._supports("acquire_lease") and (run_row.get("lease_owner") == self.worker_id) else {}),
+            **({"expect_lease_owner": self._lease_owner} if self._supports("acquire_lease") and self._lease_owner and (run_row.get("lease_owner") == self._lease_owner) else {}),
         )
         if not ok:
             raise ValueError(f"Gate '{gate_id}' was already resolved concurrently")
