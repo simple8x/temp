@@ -160,6 +160,37 @@ class TestLeaseHeartbeat(unittest.TestCase):
         store.close()
 
 
+    def test_one_runtime_can_execute_distinct_runs_concurrently(self) -> None:
+        store = SQLiteStore(self.db)
+        calls: list[str] = []
+
+        async def slow(ctx: RunContext, inp: S) -> S:
+            calls.append(ctx.run_id)
+            await asyncio.sleep(0.15)
+            return S(value=inp.value + 1)
+
+        rt = self._runtime(store, "shared-runtime", fn=slow)
+
+        async def go():
+            return await asyncio.gather(
+                rt.start("a", {"value": 1}, run_id="r-concurrent-a"),
+                rt.start("a", {"value": 10}, run_id="r-concurrent-b"),
+            )
+
+        results = run(go())
+        self.assertEqual([r.status for r in results], [RunStatus.COMPLETED, RunStatus.COMPLETED])
+        self.assertEqual({r.run_id for r in results}, {"r-concurrent-a", "r-concurrent-b"})
+        self.assertEqual(set(calls), {"r-concurrent-a", "r-concurrent-b"})
+        self.assertEqual(store.get_run("r-concurrent-a")["status"], RunStatus.COMPLETED.value)
+        self.assertEqual(store.get_run("r-concurrent-b")["status"], RunStatus.COMPLETED.value)
+        store.close()
+
+    def test_runtime_rejects_store_without_lease_capabilities(self) -> None:
+        nodes = {"a": NodeSpec("a", S, S, lambda ctx, inp: inp)}
+        with self.assertRaisesRegex(ValueError, "mandatory lease capabilities"):
+            GraphRuntime("wf", nodes, {"a": lambda _: None}, object())
+
+
 class TestOutbox(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp()
