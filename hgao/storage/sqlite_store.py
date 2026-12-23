@@ -522,7 +522,7 @@ class SQLiteStore:
             if row is None:
                 return False
             cur_owner, cur_exp = row["lease_owner"], row["lease_expires_at"]
-            if cur_owner is not None and cur_exp is not None and parse_utc(cur_exp) > ts and cur_owner != owner:
+            if cur_owner is not None and (cur_exp is None or parse_utc(cur_exp) > ts):
                 return False
             conn.execute(
                 "UPDATE workflow_runs SET lease_owner = ?, lease_expires_at = ?, heartbeat_at = ?, updated_at = ? WHERE run_id = ?",
@@ -609,6 +609,9 @@ class SQLiteStore:
                     (token, now_text, d["outbox_id"]),
                 )
                 d["payload"] = json.loads(d["payload"])
+                d["status"] = "IN_FLIGHT"
+                d["attempts"] = int(d["attempts"]) + 1
+                d["updated_at"] = now_text
                 d["claim_token"] = token
                 out.append(d)
             return out
