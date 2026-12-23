@@ -207,6 +207,7 @@ class TestOutbox(unittest.TestCase):
         self.assertEqual(delivered[0]["idempotency_key"], calls[0])
 
     def test_outbox_reclaims_expired_claim_and_fences_old_worker(self) -> None:
+        self.store.create_run("run-claim", "wf", 5, 100)
         self.store.enqueue_outbox("run-claim", "publish", "idem-claim", {"value": 9})
         first = self.store.claim_outbox(lease_sec=60)
         self.assertEqual(len(first), 1)
