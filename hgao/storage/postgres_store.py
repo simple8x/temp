@@ -342,7 +342,7 @@ class PostgresStore:
             if row is None:
                 return False
             cur_owner, cur_exp = row["lease_owner"], row["lease_expires_at"]
-            if cur_owner is not None and cur_exp is not None and parse_utc(cur_exp) > ts and cur_owner != owner:
+            if cur_owner is not None and (cur_exp is None or parse_utc(cur_exp) > ts):
                 return False
             await conn.execute(
                 "UPDATE workflow_runs SET lease_owner = $1, lease_expires_at = $2, heartbeat_at = $3, updated_at = now() WHERE run_id = $4",
