@@ -32,7 +32,8 @@ python3 cli.py approve GATE_ID --reviewer dev --note OK
 python3 cli.py reject GATE_ID           # từ chối -> run FAILED
 python3 cli.py resume RUN_ID            # crash recovery cho run RUNNING/PENDING (nhận lease)
 python3 cli.py watchdog                 # gate quá hạn -> EXPIRED/TIMED_OUT, báo run treo + lease hết hạn
-python3 cli.py outbox [--status PENDING] [--drain]   # xem / giao transactional outbox
+python3 cli.py outbox [--status PENDING]                 # xem transactional outbox
+# --drain currently returns BLOCKED until an external delivery adapter is configured
 python3 cli.py topology --format mermaid
 python3 cli.py config                   # cấu hình hiện tại từ env (API key bị che)
 ```
@@ -72,7 +73,7 @@ Mọi biến `HGAO_*` trong `.env.example` nay đều được `hgao.config.HGAO
 - Phê duyệt HITL chỉ dùng được một lần; duyệt trùng/đồng thời bị chặn (compare-and-set); gate quá hạn không duyệt được.
 - Checkpoint và cập nhật run ghi trong một giao dịch. Node `side_effect=True` không bị retry.
 - **Lease/heartbeat (v1.1.0):** mỗi lần `start`/`resume_run` nhận lease của worker (`HGAO_LEASE_TTL_SEC`, mặc định 30s) và heartbeat gia hạn định kỳ. Hai worker không thể cùng chạy một run; worker mất lease nhận `LeaseLost` và mọi lần ghi đều bị chặn trong cùng giao dịch. Lease hết hạn → worker khác takeover an toàn qua `resume_run`.
-- **Transactional outbox (v1.1.0):** node `side_effect=True` ghi một bản ghi outbox cùng giao dịch với checkpoint. `OutboxDispatcher(store, handler).drain()` giao lại cho hệ ngoài (ít nhất một lần) kể cả sau crash; handler phải dùng `record["idempotency_key"]` (ổn định theo run/node/lần ghé) để chống trùng phía nhận.
+- **Transactional outbox (v1.1.0):** node `side_effect=True` ghi outbox cùng giao dịch với checkpoint. Claim có lease và fencing token; claim `IN_FLIGHT` hết hạn được reclaim sau crash, và worker cũ không thể ACK claim mới. `OutboxDispatcher(store, handler).drain()` chỉ an toàn khi được gọi với delivery handler thực sự; phía nhận phải dùng `record["idempotency_key"]` để chống trùng. CLI `outbox --drain` bị BLOCKED vì hiện chưa có external delivery adapter; không được coi việc in stdout là delivery.
 - Crash sau side-effect nhưng trước checkpoint vẫn có thể chạy lại node khi resume — hãy dùng `ctx.idempotency_key` / outbox ở hệ ngoài.
 - Watchdog chỉ báo cáo; không tự resume. Run có `lease_expired_runs` trong báo cáo là ứng viên an toàn để takeover thủ công.
 
