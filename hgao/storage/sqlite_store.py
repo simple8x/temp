@@ -274,8 +274,8 @@ class SQLiteStore:
             sql += " AND status = ?"
             values.append(RunStatus(expect_status).value)
         if expect_lease_owner is not None:
-            sql += " AND lease_owner = ?"
-            values.append(expect_lease_owner)
+            sql += " AND lease_owner = ? AND lease_expires_at > ?"
+            values.extend([expect_lease_owner, _utc_now()])
         return conn.execute(sql, values).rowcount
 
     def get_run_by_idempotency_key(self, key: str) -> dict[str, Any] | None:
@@ -537,8 +537,8 @@ class SQLiteStore:
         exp = (ts + timedelta(seconds=ttl_sec)).isoformat()
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE workflow_runs SET lease_expires_at = ?, heartbeat_at = ?, updated_at = ? WHERE run_id = ? AND lease_owner = ?",
-                (exp, ts.isoformat(), ts.isoformat(), run_id, owner),
+                "UPDATE workflow_runs SET lease_expires_at = ?, heartbeat_at = ?, updated_at = ? WHERE run_id = ? AND lease_owner = ? AND lease_expires_at > ?",
+                (exp, ts.isoformat(), ts.isoformat(), run_id, owner, ts.isoformat()),
             )
             return cur.rowcount == 1
 
