@@ -199,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     p_out = sub.add_parser("outbox", help="Liệt kê / giao các bản ghi transactional outbox")
     p_out.add_argument("--run-id", default=None)
     p_out.add_argument("--status", default=None, choices=["PENDING", "IN_FLIGHT", "DONE"])
-    p_out.add_argument("--drain", action="store_true", help="Giao các bản ghi PENDING cho handler mặc định (in ra stdout)")
+    p_out.add_argument("--drain", action="store_true", help="Yêu cầu giao outbox; BLOCKED nếu chưa cấu hình delivery adapter")
 
     p_topo = sub.add_parser("topology", help="Xuất topology chỉ đọc từ code")
     p_topo.add_argument("--format", choices=["mermaid", "json"], default="mermaid")
