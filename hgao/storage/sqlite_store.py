@@ -249,20 +249,19 @@ class SQLiteStore:
     def _call_update_run_tx(self, conn: sqlite3.Connection, run_id: str, run_fields: dict[str, Any],
                             expect_status: RunStatus | None = None,
                             expect_lease_owner: str | None = None) -> int:
-        # Tương thích ngược: test cũ monkeypatch _update_run_tx với chữ ký cũ (chưa có lease).
-        if expect_lease_owner is None and expect_status is None:
+        # Never drop a requested lease fence for compatibility: that would turn
+        # a protected write into an unfenced write (fail open).
+        if expect_lease_owner is not None:
+            return self._update_run_tx(conn, run_id, run_fields,
+                                       expect_status=expect_status,
+                                       expect_lease_owner=expect_lease_owner)
+        # Legacy test doubles may still expose the pre-lease signature.
+        if expect_status is None:
             try:
                 return self._update_run_tx(conn, run_id, run_fields)
             except TypeError:
-                return self._update_run_tx(conn, run_id, run_fields, expect_status=expect_status,
-                                           expect_lease_owner=expect_lease_owner)
-        try:
-            return self._update_run_tx(conn, run_id, run_fields, expect_status=expect_status,
-                                       expect_lease_owner=expect_lease_owner)
-        except TypeError as exc:
-            if "expect_lease_owner" not in str(exc) and "unexpected keyword" not in str(exc):
-                raise
-            return self._update_run_tx(conn, run_id, run_fields, expect_status=expect_status)
+                return self._update_run_tx(conn, run_id, run_fields, expect_status=expect_status)
+        return self._update_run_tx(conn, run_id, run_fields, expect_status=expect_status)
 
     def _update_run_tx(self, conn: sqlite3.Connection, run_id: str, run_fields: dict[str, Any],
                        expect_status: RunStatus | None = None,
