@@ -112,8 +112,9 @@ class GraphRuntime:
                     return
         except asyncio.CancelledError:
             raise
-        except Exception:
-            pass  # lỗi tạm thời: lần heartbeat sau thử lại; commit vẫn được kiểm lease
+        except Exception as exc:
+            lost_event.set()
+            return
 
     def _check_lease(self) -> None:
         lost_event = self._lease_lost_event.get()
@@ -487,6 +488,7 @@ class GraphRuntime:
                     last_error = f"Schema validation failed on attempt {attempt + 1}: {exc}"
                 except Exception as exc:
                     last_error = f"Node '{current}' error on attempt {attempt + 1}: {type(exc).__name__}: {exc}"
+            self._check_lease()
             ctx.idempotency_key = None
 
             if validated_out is None:
