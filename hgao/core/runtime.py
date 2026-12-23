@@ -117,10 +117,12 @@ class GraphRuntime:
 
     async def _acquire_lease(self, run_id: str) -> str:
         if self._supports("acquire_lease"):
-            ok = await self._s("acquire_lease", run_id, self.worker_id, ttl_sec=self.lease_ttl_sec)
+            # worker_id là danh tính cấu hình; lease owner phải duy nhất theo từng lần acquire.
+            owner_token = f"{self.worker_id}:{uuid.uuid4().hex}"
+            ok = await self._s("acquire_lease", run_id, owner_token, ttl_sec=self.lease_ttl_sec)
             if not ok:
-                raise LeaseLost(f"Run {run_id} is already leased by another worker")
-            return self.worker_id
+                raise LeaseLost(f"Run {run_id} is already leased")
+            return owner_token
         return self.worker_id  # store cũ không hỗ trợ lease: chạy không lease (tương thích ngược)
 
     async def _release_lease(self, run_id: str, owner: str) -> None:
@@ -579,10 +581,18 @@ class OutboxDispatcher:
                 if inspect.isawaitable(res):
                     await res
             except Exception as exc:  # handler lỗi -> trả lại PENDING để thử lại
-                await self._s("mark_outbox_failed", rec["outbox_id"], f"{type(exc).__name__}: {exc}")
-                stats["failed"] += 1
+                released = await self._s(
+                    "mark_outbox_failed", rec["outbox_id"],
+                    f"{type(exc).__name__}: {exc}", rec["claim_token"],
+                )
+                if released:
+                    stats["failed"] += 1
             else:
-                await self._s("mark_outbox_done", rec["outbox_id"])
-                stats["done"] += 1
+                completed = await self._s("mark_outbox_done", rec["outbox_id"], rec["claim_token"])
+                if completed:
+                    stats["done"] += 1
+                else:
+                    # Claim lease đã bị reclaim; worker cũ không được finalize.
+                    stats["failed"] += 1
         return stats
 
