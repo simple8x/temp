@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import uuid
 from dataclasses import dataclass, field
@@ -87,8 +88,8 @@ class GraphRuntime:
         self.worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
         self.lease_ttl_sec = lease_ttl_sec
         self.heartbeat_sec = heartbeat_sec if heartbeat_sec is not None else max(1.0, lease_ttl_sec / 3)
-        self._lease_owner: str | None = None
-        self._lease_lost = False
+        self._lease_owner = contextvars.ContextVar(f"hgao_lease_owner_{id(self)}", default=None)
+        self._lease_lost_event = contextvars.ContextVar(f"hgao_lease_lost_{id(self)}", default=None)
 
     # ------------------------------------------------------------------ helpers
     async def _s(self, method: str, *args: Any, **kwargs: Any) -> Any:
@@ -97,14 +98,14 @@ class GraphRuntime:
     def _supports(self, method: str) -> bool:
         return hasattr(self.store, method)
 
-    async def _heartbeat_loop(self, run_id: str, owner: str) -> None:
+    async def _heartbeat_loop(self, run_id: str, owner: str, lost_event: asyncio.Event) -> None:
         """Gia hạn lease định kỳ; mất lease -> đặt cờ để _execute dừng ở điểm kiểm kế tiếp."""
         try:
             while True:
                 await asyncio.sleep(self.heartbeat_sec)
                 ok = await self._s("renew_lease", run_id, owner, ttl_sec=self.lease_ttl_sec)
                 if not ok:
-                    self._lease_lost = True
+                    lost_event.set()
                     return
         except asyncio.CancelledError:
             raise
@@ -112,10 +113,15 @@ class GraphRuntime:
             pass  # lỗi tạm thời: lần heartbeat sau thử lại; commit vẫn được kiểm lease
 
     def _check_lease(self) -> None:
-        if getattr(self, "_lease_lost", False):
+        lost_event = self._lease_lost_event.get()
+        if lost_event is not None and lost_event.is_set():
             raise LeaseLost(f"Worker {self.worker_id!r} lost the lease for its run")
 
     async def _acquire_lease(self, run_id: str) -> str:
+        required = ("acquire_lease", "renew_lease", "release_lease")
+        missing = [name for name in required if not self._supports(name)]
+        if missing:
+            raise LeaseLost(f"Store lacks mandatory lease capabilities: {', '.join(missing)}")
         if self._supports("acquire_lease"):
             # worker_id là danh tính cấu hình; lease owner phải duy nhất theo từng lần acquire.
             owner_token = f"{self.worker_id}:{uuid.uuid4().hex}"
@@ -123,7 +129,7 @@ class GraphRuntime:
             if not ok:
                 raise LeaseLost(f"Run {run_id} is already leased")
             return owner_token
-        return self.worker_id  # store cũ không hỗ trợ lease: chạy không lease (tương thích ngược)
+        raise LeaseLost("Store does not support mandatory lease fencing")
 
     async def _release_lease(self, run_id: str, owner: str) -> None:
         if self._supports("release_lease"):
@@ -169,8 +175,8 @@ class GraphRuntime:
             "current_node": node_name,
             "error_detail": {"error": err},
         }
-        if self._lease_owner is not None and self._supports("acquire_lease"):
-            fields["expect_lease_owner"] = self._lease_owner
+        if self._lease_owner.get() is not None and self._supports("acquire_lease"):
+            fields["expect_lease_owner"] = self._lease_owner.get()
             fields["lease_owner"] = None
             fields["lease_expires_at"] = None
         try:
@@ -233,11 +239,12 @@ class GraphRuntime:
             budget_tokens=budget_tokens,
         )
         owner = await self._acquire_lease(rid)
-        self._lease_owner = owner
-        self._lease_lost = False
-        hb = asyncio.create_task(self._heartbeat_loop(rid, owner)) if self._supports("acquire_lease") else None
+        self._lease_owner.set(owner)
+        lost_event = asyncio.Event()
+        self._lease_lost_event.set(lost_event)
+        hb = asyncio.create_task(self._heartbeat_loop(rid, owner, lost_event))
         try:
-            kw: dict[str, Any] = {"expect_lease_owner": owner} if self._supports("acquire_lease") else {}
+            kw: dict[str, Any] = {"expect_lease_owner": owner}
             await self._s(
                 "commit_checkpoint",
                 rid,
@@ -251,9 +258,9 @@ class GraphRuntime:
         finally:
             if hb is not None:
                 hb.cancel()
-            if self._supports("acquire_lease"):
-                await self._release_lease(rid, owner)
-            self._lease_owner = None
+            await self._release_lease(rid, owner)
+            self._lease_owner.set(None)
+            self._lease_lost_event.set(None)
 
     async def resume_run(self, run_id: str, *, retry_failed: bool = False) -> RunResult:
         """Phục hồi run PENDING/RUNNING (crash) từ checkpoint gần nhất.
@@ -297,17 +304,18 @@ class GraphRuntime:
         )
         self._emit_span(run_id, "run.resumed", {"node": start_node, "steps_used": ctx.steps_used})
         owner = await self._acquire_lease(run_id)
-        self._lease_owner = owner
-        self._lease_lost = False
-        hb = asyncio.create_task(self._heartbeat_loop(run_id, owner)) if self._supports("acquire_lease") else None
+        self._lease_owner.set(owner)
+        lost_event = asyncio.Event()
+        self._lease_lost_event.set(lost_event)
+        hb = asyncio.create_task(self._heartbeat_loop(run_id, owner, lost_event))
         try:
             return await self._execute(ctx, start_node)
         finally:
             if hb is not None:
                 hb.cancel()
-            if self._supports("acquire_lease"):
-                await self._release_lease(run_id, owner)
-            self._lease_owner = None
+            await self._release_lease(run_id, owner)
+            self._lease_owner.set(None)
+            self._lease_lost_event.set(None)
 
     async def resume_gate(
         self,
@@ -364,7 +372,7 @@ class GraphRuntime:
                     "error_detail": {"error": f"Gate '{node_name}' rejected", "payload": validated_payload},
                 },
                 expect_run_status=RunStatus.SUSPENDED,
-                **({"expect_lease_owner": self._lease_owner} if self._supports("acquire_lease") and self._lease_owner and (run_row.get("lease_owner") == self._lease_owner) else {}),
+                **({"expect_lease_owner": self._lease_owner.get()} if self._supports("acquire_lease") and self._lease_owner.get() and (run_row.get("lease_owner") == self._lease_owner.get()) else {}),
             )
             if not ok:
                 raise ValueError(f"Gate '{gate_id}' was already resolved concurrently")
@@ -388,7 +396,7 @@ class GraphRuntime:
             run_fields={"status": RunStatus.RUNNING, "current_node": node_name, "resume_ttl_at": None},
             checkpoint={"node_name": f"{node_name}:gate_approved", "state_patch": patch, "is_snapshot": False},
             expect_run_status=RunStatus.SUSPENDED,
-            **({"expect_lease_owner": self._lease_owner} if self._supports("acquire_lease") and self._lease_owner and (run_row.get("lease_owner") == self._lease_owner) else {}),
+            **({"expect_lease_owner": self._lease_owner.get()} if self._supports("acquire_lease") and self._lease_owner.get() and (run_row.get("lease_owner") == self._lease_owner.get()) else {}),
         )
         if not ok:
             raise ValueError(f"Gate '{gate_id}' was already resolved concurrently")
@@ -425,7 +433,7 @@ class GraphRuntime:
                     self.gate.check(ctx, node, inp)
             except GateSuspended as suspend:
                 ttl_at = (datetime.now(timezone.utc) + timedelta(seconds=suspend.ttl_sec)).isoformat()
-                _skw: dict[str, Any] = {"expect_lease_owner": self._lease_owner} if (self._lease_owner and self._supports("acquire_lease")) else {}
+                _skw: dict[str, Any] = {"expect_lease_owner": self._lease_owner.get()}
                 await self._s(
                     "suspend_at_gate",
                     ctx.run_id,
@@ -501,8 +509,8 @@ class GraphRuntime:
 
             is_snapshot = (ctx.steps_used % self.snapshot_every) == 0
             _ckw: dict[str, Any] = {}
-            if self._lease_owner and self._supports("acquire_lease"):
-                _ckw["expect_lease_owner"] = self._lease_owner
+            if self._lease_owner.get() is not None:
+                _ckw["expect_lease_owner"] = self._lease_owner.get()
             _fields: dict[str, Any] = {
                 "status": RunStatus.RUNNING if next_node else RunStatus.COMPLETED,
                 "step_count": ctx.steps_used,
