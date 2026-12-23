@@ -18,8 +18,11 @@ CREATE TABLE IF NOT EXISTS run_outbox (
     last_error      TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claim_token     TEXT,
     UNIQUE (run_id, idempotency_key)
 );
+
+ALTER TABLE run_outbox ADD COLUMN IF NOT EXISTS claim_token TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_outbox_status_created ON run_outbox (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_lease ON workflow_runs (lease_expires_at);
