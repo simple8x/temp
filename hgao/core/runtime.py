@@ -78,6 +78,9 @@ class GraphRuntime:
             raise ValueError("snapshot_every must be >= 1")
         if lease_ttl_sec < 1:
             raise ValueError("lease_ttl_sec must be >= 1")
+        missing_lease = [name for name in ("acquire_lease", "renew_lease", "release_lease") if not hasattr(store, name)]
+        if missing_lease:
+            raise ValueError(f"Store lacks mandatory lease capabilities: {\", \".join(missing_lease)}")
         self.workflow_name = workflow_name
         self.nodes = nodes
         self.router = router
