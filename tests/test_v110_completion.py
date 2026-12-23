@@ -128,6 +128,13 @@ class TestLeaseHeartbeat(unittest.TestCase):
         self.assertEqual(res.state["value"], 6)
         store2.close()
 
+    def test_incomplete_lease_fails_closed(self) -> None:
+        store = SQLiteStore(self.db)
+        store.create_run("r-incomplete", "wf", 5, 100)
+        store.update_run("r-incomplete", lease_owner="orphaned-owner", lease_expires_at=None)
+        self.assertFalse(store.acquire_lease("r-incomplete", "new-owner"))
+        store.close()
+
     def test_watchdog_reports_lease_expired_runs(self) -> None:
         store = SQLiteStore(self.db)
         now = datetime.now(timezone.utc)
