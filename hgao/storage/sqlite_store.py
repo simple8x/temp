@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -96,6 +97,7 @@ class SQLiteStore:
                 last_error  TEXT,
                 created_at  TEXT NOT NULL,
                 updated_at  TEXT NOT NULL,
+                claim_token TEXT,
                 UNIQUE (run_id, idempotency_key)
             );
             """
@@ -105,6 +107,9 @@ class SQLiteStore:
         for col in ("lease_owner", "lease_expires_at", "heartbeat_at"):
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE workflow_runs ADD COLUMN {col} TEXT")
+        outbox_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(run_outbox)")}
+        if "claim_token" not in outbox_cols:
+            self.conn.execute("ALTER TABLE run_outbox ADD COLUMN claim_token TEXT")
         self.conn.commit()
 
     def close(self) -> None:
@@ -575,37 +580,55 @@ class SQLiteStore:
         with self._tx() as conn:
             return self._insert_outbox_tx(conn, run_id, node_name, idempotency_key, payload)
 
-    def claim_outbox(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Lấy các bản ghi PENDING (đánh dấu IN_FLIGHT trong cùng giao dịch)."""
+    def claim_outbox(self, limit: int = 100, lease_sec: int = 60) -> list[dict[str, Any]]:
+        """Claim PENDING hoặc reclaim IN_FLIGHT đã hết hạn; token fencing chống worker cũ."""
+        if limit < 1 or lease_sec < 1:
+            raise ValueError("limit and lease_sec must be >= 1")
+        now = datetime.now(timezone.utc)
+        now_text = now.isoformat()
+        stale_before = (now - timedelta(seconds=lease_sec)).isoformat()
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT * FROM run_outbox WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT ?",
-                (limit,),
+                """
+                SELECT * FROM run_outbox
+                WHERE status = 'PENDING'
+                   OR (status = 'IN_FLIGHT' AND updated_at <= ?)
+                ORDER BY created_at ASC LIMIT ?
+                """,
+                (stale_before, limit),
             ).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
-                d["payload"] = json.loads(d["payload"])
+                token = str(uuid.uuid4())
                 conn.execute(
-                    "UPDATE run_outbox SET status = 'IN_FLIGHT', attempts = attempts + 1, updated_at = ? WHERE outbox_id = ?",
-                    (_utc_now(), d["outbox_id"]),
+                    """UPDATE run_outbox
+                       SET status = 'IN_FLIGHT', attempts = attempts + 1,
+                           claim_token = ?, updated_at = ?
+                       WHERE outbox_id = ?""",
+                    (token, now_text, d["outbox_id"]),
                 )
+                d["payload"] = json.loads(d["payload"])
+                d["claim_token"] = token
                 out.append(d)
             return out
 
-    def mark_outbox_done(self, outbox_id: str) -> bool:
+    def mark_outbox_done(self, outbox_id: str, claim_token: str) -> bool:
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE run_outbox SET status = 'DONE', updated_at = ? WHERE outbox_id = ?",
-                (_utc_now(), outbox_id),
+                """UPDATE run_outbox SET status = 'DONE', claim_token = NULL, updated_at = ?
+                   WHERE outbox_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?""",
+                (_utc_now(), outbox_id, claim_token),
             )
             return cur.rowcount == 1
 
-    def mark_outbox_failed(self, outbox_id: str, error: str) -> bool:
+    def mark_outbox_failed(self, outbox_id: str, error: str, claim_token: str) -> bool:
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE run_outbox SET status = 'PENDING', last_error = ?, updated_at = ? WHERE outbox_id = ?",
-                (str(error)[:500], _utc_now(), outbox_id),
+                """UPDATE run_outbox SET status = 'PENDING', claim_token = NULL,
+                   last_error = ?, updated_at = ?
+                   WHERE outbox_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?""",
+                (str(error)[:500], _utc_now(), outbox_id, claim_token),
             )
             return cur.rowcount == 1
 
