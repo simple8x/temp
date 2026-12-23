@@ -153,15 +153,12 @@ class PostgresStore:
 
     async def _update_run_compat(self, conn: Any, run_id: str, run_fields: dict[str, Any],
                                  expect_lease_owner: str | None = None) -> int:
-        # Tương thích ngược: test cũ monkeypatch _update_run_conn với chữ ký 3 tham số.
-        if expect_lease_owner is None:
-            return await self._update_run_conn(conn, run_id, run_fields)
-        try:
-            return await self._update_run_conn(conn, run_id, run_fields, expect_lease_owner=expect_lease_owner)
-        except TypeError as exc:
-            if "expect_lease_owner" not in str(exc):
-                raise
-            return await self._update_run_conn(conn, run_id, run_fields)
+        # Never remove a requested lease fence for compatibility: doing so
+        # would allow a protected write without proving current lease ownership.
+        if expect_lease_owner is not None:
+            return await self._update_run_conn(conn, run_id, run_fields,
+                                               expect_lease_owner=expect_lease_owner)
+        return await self._update_run_conn(conn, run_id, run_fields)
 
     async def update_run(self, run_id: str, **run_fields: Any) -> None:
         expect_lease_owner = run_fields.pop("expect_lease_owner", None)
