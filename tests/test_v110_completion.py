@@ -128,6 +128,20 @@ class TestLeaseHeartbeat(unittest.TestCase):
         self.assertEqual(res.state["value"], 6)
         store2.close()
 
+    def test_expired_lease_cannot_renew_or_commit(self) -> None:
+        store = SQLiteStore(self.db)
+        store.create_run("r-expired", "wf", 5, 100)
+        self.assertTrue(store.acquire_lease("r-expired", "lease-token", ttl_sec=1))
+        past = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        store.conn.execute(
+            "UPDATE workflow_runs SET lease_expires_at = ? WHERE run_id = ?",
+            (past, "r-expired"),
+        )
+        self.assertFalse(store.renew_lease("r-expired", "lease-token", ttl_sec=30))
+        with self.assertRaises(RuntimeError):
+            store.update_run("r-expired", status=RunStatus.RUNNING, expect_lease_owner="lease-token")
+        store.close()
+
     def test_incomplete_lease_fails_closed(self) -> None:
         store = SQLiteStore(self.db)
         store.create_run("r-incomplete", "wf", 5, 100)
