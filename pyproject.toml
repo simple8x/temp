@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hgao"
+version = "1.1.0"
+description = "Hybrid Graph-Actor Orchestrator (HGAO) v1.1.0"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+llm = ["httpx>=0.23"]
+yaml = ["PyYAML>=6.0"]
+postgres = ["asyncpg>=0.29"]
+otel = ["opentelemetry-api>=1.25", "opentelemetry-sdk>=1.25"]
+dev = ["pytest>=8.0", "httpx>=0.23", "PyYAML>=6.0", "asyncpg>=0.29"]
+
+[project.scripts]
+hgao = "cli:main"
+
+[tool.setuptools]
+py-modules = ["cli"]
+
+[tool.setuptools.packages.find]
+include = ["hgao*"]
