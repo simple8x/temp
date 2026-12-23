@@ -22,6 +22,9 @@ Branch: `fix/hgao-v1.1.0-hardening`
    - Runtime generates a unique owner token for each lease acquisition; configured `worker_id` is no longer used as the lease identity.
    - SQLite and PostgreSQL reject takeover while an owner has an active or incomplete lease.
    - Heartbeat renewal and protected writes reject expired leases, even if no replacement worker has acquired the run yet.
+   - Runtime now rejects stores without acquire/renew/release lease capabilities at construction; there is no legacy no-lease execution mode.
+   - Lease owner and lease-loss state are context-local, so concurrent runs on one GraphRuntime instance cannot overwrite each other's owner state.
+   - Heartbeat errors mark the run lease-lost; the runtime checks lease state again after node execution and before checkpointing.
 
 ## Regression coverage added
 
@@ -31,9 +34,11 @@ Branch: `fix/hgao-v1.1.0-hardening`
 - Outbox claim can be reclaimed after process restart/lease expiry.
 - A stale outbox claim token cannot acknowledge the reclaimed row.
 - CLI drain is blocked and leaves pending rows untouched without a delivery adapter.
+- One GraphRuntime instance can execute distinct runs concurrently without sharing lease state.
+- Runtime construction rejects a store without mandatory lease capabilities.
 
 ## Verification status
 
-**NOT RUN.** No test suite, database integration test, workflow, deployment, PR, or merge was executed as part of this remediation. The new regression tests are authored but remain unverified until run in a suitable environment.
+**NOT RUN.** Regression tests have been added, but no test suite, database integration test, workflow, deployment, PR, or merge has been executed as part of this remediation. The new regression tests are authored but remain unverified until run in a suitable environment.
 
 PostgreSQL behavior requires a real PostgreSQL integration run. External delivery semantics still require a configured receiver that honors `idempotency_key`.
