@@ -213,6 +213,9 @@ class TestOutbox(unittest.TestCase):
         self.assertEqual(len(first), 1)
         old_token = first[0]["claim_token"]
 
+        # Process restart after claim: the row remains IN_FLIGHT in durable storage.
+        self.store.close()
+        self.store = SQLiteStore(self.db)
         stale = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
         self.store.conn.execute(
             "UPDATE run_outbox SET updated_at = ? WHERE outbox_id = ?",
