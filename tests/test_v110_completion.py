@@ -227,6 +227,20 @@ class TestOutbox(unittest.TestCase):
         self.assertTrue(self.store.mark_outbox_done(second[0]["outbox_id"], new_token))
         self.assertEqual(self.store.list_outbox()[0]["status"], "DONE")
 
+    def test_cli_drain_refuses_without_delivery_adapter(self) -> None:
+        import contextlib
+        import io
+        from cli import main
+
+        self.store.create_run("run-cli", "wf", 5, 100)
+        self.store.enqueue_outbox("run-cli", "publish", "idem-cli", {"value": 3})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["--db", str(self.db), "outbox", "--drain"])
+        self.assertEqual(code, 2)
+        self.assertIn('"status": "BLOCKED"', output.getvalue())
+        self.assertEqual(self.store.list_outbox("run-cli")[0]["status"], "PENDING")
+
     def test_outbox_handler_failure_returns_to_pending(self) -> None:
         async def pub(ctx: RunContext, inp: S) -> S:
             return S(value=1)
