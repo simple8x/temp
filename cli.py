@@ -11,7 +11,6 @@ from typing import Any
 from hgao.config import HGAOSettings
 from hgao.core.contracts import LeaseLost
 from hgao.core.dsl import export_topology_json, export_topology_mermaid
-from hgao.core.runtime import OutboxDispatcher
 from hgao.core.watchdog import WatchdogSweeper
 from hgao.workflows.research_publish import build_research_publish_runtime, workflow_topology
 
@@ -104,15 +103,12 @@ async def _run_pg(args: argparse.Namespace, settings: HGAOSettings) -> int:
 
 async def _outbox_pg(args: argparse.Namespace, store: Any) -> int:
     if args.drain:
-        delivered: list[dict[str, Any]] = []
-
-        def handler(rec: dict[str, Any]) -> None:
-            delivered.append(rec)
-            print(json.dumps({"delivered": rec["node_name"], "idempotency_key": rec["idempotency_key"], "payload": rec["payload"]}, ensure_ascii=False))
-
-        stats = await OutboxDispatcher(store, handler).drain()
-        print(json.dumps({"outbox_drain": stats, "delivered_count": len(delivered)}))
-        return 0
+        print(json.dumps({
+            "error": "outbox drain refused: no external delivery adapter is configured",
+            "status": "BLOCKED",
+            "claimed": 0,
+        }, ensure_ascii=False))
+        return 2
     rows = await store.list_outbox(args.run_id, args.status)
     print(json.dumps(rows, indent=2, ensure_ascii=False, default=str))
     return 0
@@ -156,15 +152,12 @@ def _run_sqlite(args: argparse.Namespace, settings: HGAOSettings) -> int:
             return 0
         if args.cmd == "outbox":
             if args.drain:
-                delivered: list[dict[str, Any]] = []
-
-                def handler(rec: dict[str, Any]) -> None:
-                    delivered.append(rec)
-                    print(json.dumps({"delivered": rec["node_name"], "idempotency_key": rec["idempotency_key"], "payload": rec["payload"]}, ensure_ascii=False))
-
-                stats = asyncio.run(OutboxDispatcher(store, handler).drain())
-                print(json.dumps({"outbox_drain": stats, "delivered_count": len(delivered)}))
-                return 0
+                print(json.dumps({
+                    "error": "outbox drain refused: no external delivery adapter is configured",
+                    "status": "BLOCKED",
+                    "claimed": 0,
+                }, ensure_ascii=False))
+                return 2
             print(json.dumps(store.list_outbox(args.run_id, args.status), indent=2, ensure_ascii=False))
             return 0
         return 0
