@@ -55,8 +55,8 @@ class GraphRuntime:
     - Crash recovery (`resume_run`) và typed HITL (`resume_gate`, duyệt nguyên tử, một lần).
     - Store có thể đồng bộ (SQLiteStore) hoặc bất đồng bộ (PostgresStore).
 
-    Giới hạn: chưa có lease/heartbeat. Nếu hai worker cùng `resume_run` một run đang
-    RUNNING thì node có thể chạy hai lần; side-effect phải dùng `ctx.idempotency_key`.
+    Lease/heartbeat dùng token riêng cho từng lần acquire; checkpoint và heartbeat
+    được fence theo token hiện hành. Side-effect ngoài vẫn cần idempotency key.
     """
 
     def __init__(
