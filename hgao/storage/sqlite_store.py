@@ -592,7 +592,7 @@ class SQLiteStore:
                 """
                 SELECT * FROM run_outbox
                 WHERE status = 'PENDING'
-                   OR (status = 'IN_FLIGHT' AND updated_at <= ?)
+                   OR (status = 'IN_FLIGHT' AND julianday(updated_at) <= julianday(?))
                 ORDER BY created_at ASC LIMIT ?
                 """,
                 (stale_before, limit),
