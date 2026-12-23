@@ -147,7 +147,7 @@ class PostgresStore:
             sql += f" AND status = ${len(params)}"
         if expect_lease_owner is not None:
             params.append(expect_lease_owner)
-            sql += f" AND lease_owner = ${len(params)}"
+            sql += f" AND lease_owner = ${len(params)} AND lease_expires_at > now()"
         res = await conn.execute(sql, *params)
         return int(res.split()[-1])
 
@@ -356,8 +356,8 @@ class PostgresStore:
         ts = now or datetime.now(timezone.utc)
         async with self._p().acquire() as conn:
             res = await conn.execute(
-                "UPDATE workflow_runs SET lease_expires_at = $1, heartbeat_at = $2, updated_at = now() WHERE run_id = $3 AND lease_owner = $4",
-                ts + timedelta(seconds=ttl_sec), ts, _uuid(run_id), owner,
+                "UPDATE workflow_runs SET lease_expires_at = $1, heartbeat_at = $2, updated_at = now() WHERE run_id = $3 AND lease_owner = $4 AND lease_expires_at > $5",
+                ts + timedelta(seconds=ttl_sec), ts, _uuid(run_id), owner, ts,
             )
         return res.split()[-1] == "1"
 
