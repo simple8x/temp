@@ -395,35 +395,46 @@ class PostgresStore:
         async with self._p().acquire() as conn:
             return await self._insert_outbox_conn(conn, run_id, node_name, idempotency_key, payload)
 
-    async def claim_outbox(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Đánh dấu IN_FLIGHT và trả các bản ghi PENDING (khóa dòng, chống claim trùng)."""
+    async def claim_outbox(self, limit: int = 100, lease_sec: int = 60) -> list[dict[str, Any]]:
+        """Claim PENDING hoặc reclaim IN_FLIGHT hết hạn; claim_token fence worker cũ."""
+        if limit < 1 or lease_sec < 1:
+            raise ValueError("limit and lease_sec must be >= 1")
+        token = str(uuid.uuid4())
         async with self._p().acquire() as conn, conn.transaction():
             rows = await conn.fetch(
                 """
                 UPDATE run_outbox
-                SET status = 'IN_FLIGHT', attempts = attempts + 1, updated_at = now()
+                SET status = 'IN_FLIGHT', attempts = attempts + 1,
+                    claim_token = $2, updated_at = now()
                 WHERE outbox_id IN (
-                    SELECT outbox_id FROM run_outbox WHERE status = 'PENDING'
+                    SELECT outbox_id FROM run_outbox
+                    WHERE status = 'PENDING'
+                       OR (status = 'IN_FLIGHT'
+                           AND updated_at <= now() - ($3 * interval '1 second'))
                     ORDER BY created_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED
                 )
                 RETURNING *
                 """,
-                limit,
+                limit, token, lease_sec,
             )
         return [_row(r) for r in rows]  # type: ignore[misc]
 
-    async def mark_outbox_done(self, outbox_id: str) -> bool:
+    async def mark_outbox_done(self, outbox_id: str, claim_token: str) -> bool:
         async with self._p().acquire() as conn:
             res = await conn.execute(
-                "UPDATE run_outbox SET status = 'DONE', updated_at = now() WHERE outbox_id = $1", _uuid(outbox_id)
+                """UPDATE run_outbox SET status = 'DONE', claim_token = NULL, updated_at = now()
+                   WHERE outbox_id = $1 AND status = 'IN_FLIGHT' AND claim_token = $2""",
+                _uuid(outbox_id), claim_token,
             )
         return res.split()[-1] == "1"
 
-    async def mark_outbox_failed(self, outbox_id: str, error: str) -> bool:
+    async def mark_outbox_failed(self, outbox_id: str, error: str, claim_token: str) -> bool:
         async with self._p().acquire() as conn:
             res = await conn.execute(
-                "UPDATE run_outbox SET status = 'PENDING', last_error = $1, updated_at = now() WHERE outbox_id = $2",
-                str(error)[:500], _uuid(outbox_id),
+                """UPDATE run_outbox SET status = 'PENDING', claim_token = NULL,
+                   last_error = $1, updated_at = now()
+                   WHERE outbox_id = $2 AND status = 'IN_FLIGHT' AND claim_token = $3""",
+                str(error)[:500], _uuid(outbox_id), claim_token,
             )
         return res.split()[-1] == "1"
 
