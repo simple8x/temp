@@ -1,0 +1,1571 @@
+diff --git a/contracts/LAYERS.json b/contracts/LAYERS.json
+index b8a660b..926cf4a 100644
+--- a/contracts/LAYERS.json
++++ b/contracts/LAYERS.json
+@@ -28,7 +28,9 @@
+       "core.verification",
+       "core.anchor",
+       "core.recovery_bundle",
+-      "core.issuer_lifecycle"
++      "core.issuer_lifecycle",
++      "core.m2_attestation",
++      "core.procedure_v"
+     ],
+     "5": [
+       "core.mutation",
+diff --git a/core/anchor.py b/core/anchor.py
+index 21dab71..d34870e 100644
+--- a/core/anchor.py
++++ b/core/anchor.py
+@@ -337,6 +337,9 @@ class GovernedAnchor:
+         self.store_id = store_id
+         self.execution_id = execution_id
+         self.record: dict | None = None
++        # The L6 reader used before a terminal confirm (F-01). The runtime
++        # passes its own; the default reads L6 from ``aios_dir``.
++        self.read_decision = None
+ 
+     def _call(self, op: str, **fields: Any) -> dict:
+         body = self.client.call(op, store_id=self.store_id, execution_id=self.execution_id, **fields)
+@@ -504,6 +507,8 @@ class GovernedAnchor:
+             raise AnchorUnavailable("nothing is pending at the anchor")
+         wal = self.wal_identity(inner)
+         self._check_target(wal, pending)
++        if pending["terminal_status"] is not None:
++            self._check_terminal_before_confirm(wal, pending)
+         wal = wal or {"wal_id": None, "generation": None, "head": None, "sequence": 0}
+         self._call("confirm", expected_counter=self.record["counter"], version=version,
+                    wal_id=wal["wal_id"], generation=wal["generation"],
+@@ -512,6 +517,43 @@ class GovernedAnchor:
+             from . import recovery_bundle as rb
+             rb.delete_bundle(self.aios_dir, self.execution_id)  # Q is spent once confirmed
+ 
++    def _check_terminal_before_confirm(self, wal: dict | None, pending: dict) -> None:
++        """F-01 (v4.2): a terminal pending point is confirmed only when the L6
++        decision on disk is exactly the anchored one (digest, status, execution
++        and store binding) and the WAL record it targets carries the anchored
++        state. Otherwise nothing is confirmed or aborted: the pending point and
++        the recovery bundle Q stay in place (AnchorStuck)."""
++        why = None
++        try:
++            if self.read_decision is not None:
++                decision = self.read_decision()
++            elif self.aios_dir:
++                from .effect_authority import read_terminal_decision
++                decision = read_terminal_decision(self.aios_dir, self.execution_id)
++            else:
++                decision = None
++        except Exception as exc:  # noqa: BLE001 - unreadable L6 is a mismatch
++            decision, why = None, f"L6 terminal decision unreadable ({type(exc).__name__}: {exc})"
++        if why is None:
++            if decision is None:
++                why = "the L6 terminal decision is missing"
++            elif digest(dict(decision)) != pending["terminal_decision_digest"]:
++                why = "the L6 terminal decision differs from the anchored digest"
++            elif decision.get("status") != pending["terminal_status"]:
++                why = "the L6 terminal status differs from the anchored status"
++            elif decision.get("execution_id") != self.execution_id or decision.get("store_id") != self.store_id:
++                why = "the L6 terminal decision is bound to another execution or store"
++        if why is None and wal is not None:
++            record = wal["replay"].records[-1] if wal["replay"].records else None
++            payload = record.get("payload") if isinstance(record, Mapping) else None
++            if (not isinstance(payload, Mapping) or record.get("transition") != "STATE_COMMITTED"
++                    or payload.get("namespace") != "state" or digest(payload.get("state")) != pending["digest"]):
++                why = "the anchored WAL record does not carry the anchored terminal state"
++        if why is not None:
++            raise AnchorStuck(f"refusing to confirm a terminal pending point: {why}; the pending point and "
++                              "the recovery bundle are kept; operator path: reconcile L6 and the WAL against the "
++                              "anchor, never abort or re-decide")
++
+     def _recover_terminal(self, inner: Any, terminal_decision: Mapping[str, Any] | None) -> None:
+         """K2: the anchor holds a terminal pending point, the local write is
+         missing. Complete exactly that write from Q, or raise AnchorStuck."""
+diff --git a/core/anchor_service.py b/core/anchor_service.py
+index 50a5f21..8e777d9 100644
+--- a/core/anchor_service.py
++++ b/core/anchor_service.py
+@@ -50,7 +50,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+ 
+ from .anchor import (ANCHOR_DOMAIN, RESPONSE_TYPE, ZERO_DIGEST, _NAMESPACE, _strict_json, canonical,
+                      digest, validate_point, validate_record)
+-from .durable_wal import _V2_FIELDS as _WAL_RECORD_FIELDS, WAL_GENESIS, DurableTransitionLog
++from .durable_wal import _V2_FIELDS as _WAL_RECORD_FIELDS, WAL_GENERATION, WAL_GENESIS, DurableTransitionLog
+ 
+ TEST_ONLY_ENV = "AIOS_ANCHOR_SERVICE_TEST_ONLY"
+ _KEY_FILE = "anchor.key"
+@@ -394,6 +394,13 @@ def _check_wal_record(record, committed: dict, pending: dict) -> None:
+         return
+     if not isinstance(record, dict) or set(record) != _WAL_RECORD_FIELDS:
+         raise ValueError("WAL record fields are invalid")
++    # F-02 (v4.2): only the exact supported record format and generation.
++    if type(record["version"]) is not int or record["version"] != 2:
++        raise ValueError("WAL record version is not the supported version 2")
++    if type(record["generation"]) is not int or record["generation"] != WAL_GENERATION:
++        raise ValueError("WAL record generation is not the supported generation")
++    if type(pending["target_generation"]) is not int or pending["target_generation"] != WAL_GENERATION:
++        raise ValueError("pending WAL target generation is not the supported generation")
+     try:
+         checksum = DurableTransitionLog.record_checksum(record)
+     except (TypeError, ValueError) as exc:
+diff --git a/core/durable_wal.py b/core/durable_wal.py
+index fd921f4..455b89d 100644
+--- a/core/durable_wal.py
++++ b/core/durable_wal.py
+@@ -359,6 +359,11 @@ class DurableTransitionLog:
+         record = dict(record)
+         if set(record) != _V2_FIELDS or record.get("checksum") != self.record_checksum(record):
+             raise DurableWalIntegrityError("prepared WAL record is malformed or its checksum is wrong")
++        # F-02 (v4.2): exact supported version and generation, typed strictly.
++        if type(record["version"]) is not int or record["version"] != 2 \
++                or type(record["generation"]) is not int or record["generation"] != WAL_GENERATION \
++                or type(record["sequence"]) is not int or record["sequence"] < 1:
++            raise DurableWalIntegrityError("prepared WAL record version, generation or sequence is unsupported")
+         _make_private_dir(os.path.dirname(self.path))
+         with self._locked():
+             replay = self._replay_unlocked()
+diff --git a/core/issuer_lifecycle.py b/core/issuer_lifecycle.py
+index f2814f5..31db322 100644
+--- a/core/issuer_lifecycle.py
++++ b/core/issuer_lifecycle.py
+@@ -105,8 +105,9 @@ class FileHeadCommitment:
+             return 0, GENESIS
+         except (OSError, ValueError) as exc:
+             raise IssuerLifecycleUnavailable(f"head commitment unreadable: {exc}") from None
+-        if not isinstance(data, dict) or set(data) != {"count", "head", "digest"} or type(data["count"]) is not int \
+-                or not isinstance(data["head"], str) or data["digest"] != head_digest(data["count"], data["head"]):
++        if not isinstance(data, dict) or set(data) != {"count", "head", "digest"} or not _int(data["count"]) \
++                or type(data["head"]) is not str or len(data["head"]) != 64 or not set(data["head"]) <= _LOWER_HEX \
++                or data["digest"] != head_digest(data["count"], data["head"]):
+             raise IssuerLifecycleUnavailable("head commitment is malformed")
+         return data["count"], data["head"]
+ 
+@@ -123,16 +124,41 @@ class FileHeadCommitment:
+         os.replace(tmp, self.path)
+ 
+ 
+-def _public(hex_key: str):
++_LOWER_HEX = frozenset("0123456789abcdef")
++
++
++def _strict_hex(value: Any, nbytes: int, label: str) -> bytes:
++    """F-03: exactly ``nbytes`` bytes as lowercase hex, nothing else (no
++    whitespace, no prefix, no uppercase): one canonical encoding per key."""
++    if type(value) is not str or len(value) != 2 * nbytes or not set(value) <= _LOWER_HEX:
++        raise IssuerLifecycleError(f"{label} is not {nbytes} bytes of canonical lowercase hex")
++    raw = bytes.fromhex(value)
++    if raw.hex() != value:  # pragma: no cover - guaranteed by the checks above
++        raise IssuerLifecycleError(f"{label} is not canonical")
++    return raw
++
++
++def parse_public_key(value: Any, label: str = "public key"):
++    """Strict Ed25519 public key: 32 bytes, canonical lowercase hex, and a
++    point the library accepts (re-encoding must give the same bytes)."""
++    from cryptography.hazmat.primitives import serialization
+     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
++    raw = _strict_hex(value, 32, label)
+     try:
+-        return Ed25519PublicKey.from_public_bytes(bytes.fromhex(hex_key))
++        key = Ed25519PublicKey.from_public_bytes(raw)
+     except (ValueError, TypeError) as exc:
+-        raise IssuerLifecycleError(f"public key is malformed: {exc}") from None
++        raise IssuerLifecycleError(f"{label} is not a valid Ed25519 key: {exc}") from None
++    if key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw) != raw:
++        raise IssuerLifecycleError(f"{label} is not canonically encoded")
++    return key
++
++
++def _public(hex_key: str):
++    return parse_public_key(hex_key, "authority public key")
+ 
+ 
+ def key_id_of(public_key_hex: str) -> str:
+-    return "ed25519:" + hashlib.sha256(bytes.fromhex(public_key_hex)).hexdigest()[:32]
++    return "ed25519:" + hashlib.sha256(_strict_hex(public_key_hex, 32, "public key")).hexdigest()[:32]
+ 
+ 
+ def make_entry(authority_private_key, entries: list, *, event: str, public_key: str, valid_from: int,
+@@ -144,6 +170,7 @@ def make_entry(authority_private_key, entries: list, *, event: str, public_key:
+ 
+ 
+ def _int(value: Any) -> bool:
++    """F-03: a strict non-negative integer (bool, float and str refused)."""
+     return type(value) is int and value >= 0
+ 
+ 
+@@ -158,7 +185,8 @@ def verify_log(entries: Iterable[Mapping[str, Any]], authority_public_key: str,
+     for index, entry in enumerate(entries, start=1):
+         if not isinstance(entry, Mapping) or set(entry) != _ENTRY_FIELDS:
+             raise IssuerLifecycleError(f"entry {index} fields are invalid")
+-        if entry["seq"] != index or entry["prev"] != prev:
++        if type(entry["seq"]) is not int or entry["seq"] != index or type(entry["prev"]) is not str \
++                or entry["prev"] != prev:
+             raise IssuerLifecycleError(f"entry {index} breaks the chain (reordered, dropped or spliced)")
+         if entry["event"] not in EVENTS or not _int(entry["valid_from"]) or not _int(entry["at"]) \
+                 or not (entry["valid_until"] is None or _int(entry["valid_until"])):
+@@ -166,10 +194,14 @@ def verify_log(entries: Iterable[Mapping[str, Any]], authority_public_key: str,
+         if entry["at"] < last_at:
+             raise IssuerLifecycleError(f"entry {index} goes back in time")
+         try:
++            parse_public_key(entry["public_key"], f"entry {index} public key")
+             if entry["key_id"] != key_id_of(entry["public_key"]):
+                 raise IssuerLifecycleError(f"entry {index} key id does not match its key")
+-            authority.verify(bytes.fromhex(entry["signature"]), _DOMAIN + _canonical(_body(entry)))
+-        except IssuerLifecycleError:
++            signature = _strict_hex(entry["signature"], 64, f"entry {index} signature")
++            authority.verify(signature, _DOMAIN + _canonical(_body(entry)))
++        except IssuerLifecycleError as exc:
++            if "signature is not" in str(exc):
++                raise IssuerLifecycleError(f"entry {index} signature is invalid ({exc})") from None
+             raise
+         except Exception:  # noqa: BLE001 - InvalidSignature or malformed hex
+             raise IssuerLifecycleError(f"entry {index} signature is invalid") from None
+@@ -220,6 +252,106 @@ def append(entries: list, entry: Mapping[str, Any], authority_public_key: str, c
+     return new
+ 
+ 
++class LifecycleStore:
++    """F-05: crash-consistent persistence of the lifecycle log.
++
++    Append order: (1) the new log (old entries + one entry) is written to a
++    temp file, fsynced, renamed, and the directory fsynced; (2) the monotonic
++    commitment is advanced. A crash between (1) and (2) leaves the log exactly
++    ONE entry ahead of the commitment. ``load`` recovers that state by rolling
++    the commitment forward, but only when every condition holds:
++
++    * the first ``count`` entries end exactly at the committed head;
++    * there is exactly one extra entry, and the whole log (with it) verifies
++      from genesis under the pinned authority key;
++    * the commitment source is available (TPM unavailable stays BLOCKED).
++
++    Anything else (two or more extra entries, a shorter log, a fork, a bad
++    signature) is refused, never repaired. A crash before (1) completes leaves
++    the old log intact (the temp file is ignored and removed)."""
++
++    def __init__(self, path: str, authority_public_key: str, commitment: HeadCommitment):
++        self.path = path
++        self.authority_public_key = authority_public_key
++        self.commitment = commitment
++
++    def _read(self) -> list:
++        try:
++            with open(self.path, "rb") as fh:
++                raw = fh.read()
++        except FileNotFoundError:
++            return []
++        try:
++            entries = json.loads(raw, parse_constant=lambda name: (_ for _ in ()).throw(ValueError(name)))
++        except ValueError as exc:
++            raise IssuerLifecycleError(f"lifecycle log is unreadable: {exc}") from None
++        if not isinstance(entries, list):
++            raise IssuerLifecycleError("lifecycle log is not a list")
++        return entries
++
++    def _write(self, entries: list) -> None:
++        directory = os.path.dirname(os.path.abspath(self.path))
++        tmp = self.path + ".tmp"
++        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
++        try:
++            data = _canonical(entries)
++            view = memoryview(data)
++            while view:
++                view = view[os.write(fd, view):]
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++        os.replace(tmp, self.path)
++        dfd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
++        try:
++            os.fsync(dfd)
++        finally:
++            os.close(dfd)
++
++    def load(self) -> tuple[list, dict]:
++        """Verified (entries, keys); rolls forward one durable, uncommitted entry."""
++        try:
++            os.unlink(self.path + ".tmp")  # an interrupted step (1): never used
++        except FileNotFoundError:
++            pass
++        entries = self._read()
++        count, head = self.commitment.read()  # BLOCKED when unavailable
++        if len(entries) == count + 1:
++            prefix_head = entry_digest(entries[count - 1]) if count else GENESIS
++            if prefix_head != head:
++                raise IssuerLifecycleError("lifecycle log does not extend the committed head (fork)")
++            staged = (len(entries), entry_digest(entries[-1]))
++
++            class _Staged:
++                def read(self):
++                    return staged
++
++                def advance(self, *a):  # pragma: no cover
++                    raise IssuerLifecycleError("staged")
++
++            verify_log(entries, self.authority_public_key, _Staged())  # whole chain, with the new entry
++            self.commitment.advance((count, head), staged)            # roll forward (step 2 redone)
++        keys = verify_log(entries, self.authority_public_key, self.commitment)
++        return entries, keys
++
++    def append(self, entry: Mapping[str, Any]) -> dict:
++        entries, _keys = self.load()
++        new = list(entries) + [dict(entry)]
++        staged = (len(new), entry_digest(new[-1]))
++
++        class _Staged:
++            def read(self):
++                return staged
++
++            def advance(self, *a):  # pragma: no cover
++                raise IssuerLifecycleError("staged")
++
++        verify_log(new, self.authority_public_key, _Staged())
++        self._write(new)                                              # step (1)
++        self.commitment.advance((len(entries), entry_digest(entries[-1]) if entries else GENESIS), staged)  # (2)
++        return verify_log(new, self.authority_public_key, self.commitment)
++
++
+ def key_status(keys: Mapping[str, Any], key_id: str, signed_at: int) -> str:
+     """ACTIVE / RETIRED / REVOKED / INVALID / UNKNOWN for a signature made at ``signed_at``.
+     Only ACTIVE (inside the validity window) and RETIRED-before-retirement mean
+@@ -245,6 +377,6 @@ def capability(commitment: HeadCommitment) -> str:
+     return "AVAILABLE"
+ 
+ 
+-__all__ = ["EVENTS", "FileHeadCommitment", "GENESIS", "HeadCommitment", "IssuerLifecycleError",
++__all__ = ["EVENTS", "FileHeadCommitment", "LifecycleStore", "parse_public_key", "GENESIS", "HeadCommitment", "IssuerLifecycleError",
+            "IssuerLifecycleUnavailable", "TEST_ONLY_ENV", "UnavailableHeadCommitment", "append", "capability",
+            "entry_digest", "head_digest", "key_id_of", "key_status", "make_entry", "verify_log"]
+diff --git a/core/m2_attestation.py b/core/m2_attestation.py
+new file mode 100644
+index 0000000..937e81a
+--- /dev/null
++++ b/core/m2_attestation.py
+@@ -0,0 +1,207 @@
++"""D8b r3 protocol v4.2 / v4.1 §1.3-§1.4: M2 caller-verifier attestation (OD-1 DECIDED: M2).
++
++``Att`` is an Ed25519 signature by the M2 verifier principal V over the body
++of v4.1 §1.4: decision core digest ``CD``, verdict, target status, namespace,
++store, execution, contract, permit, actor, step, effect ids, evidence digests,
++the transition ``from (c, v, h, s)`` / ``target (v+1, d', h', s+1)``, key id
++and ``issued_at``.
++
++This module is the library: body construction, signing (for the verifier and
++for tests), strict parsing, keyring rules and verification with explicit time
++semantics (B). It does not decide who runs V, where its key lives or what the
++time parameters are: those are deployment and Owner items (Host, Reviewer OPEN;
++``T_life``/``delta`` UNKNOWN), so every time bound is a required argument with
++no default.
++
++Fail closed: any malformed field, unknown/foreign/revoked key, binding
++mismatch, stale or future ``issued_at``, or a PASS target without ACCEPT
++raises ``AttestationError``. UNKNOWN never verifies.
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++from typing import Any, Mapping
++
++from .issuer_lifecycle import IssuerLifecycleError, _strict_hex, key_id_of, parse_public_key
++
++ATT_TYPE = "AIOS_M2_ATTESTATION"
++ATT_VERSION = 1
++_DOMAIN = b"AIOS-M2-ATTESTATION\x00v1\x00"
++VERDICTS = ("ACCEPT", "REJECT")
++KEY_STATUSES = ("ACTIVE", "RETIRED", "REVOKED")
++BINDING_FIELDS = ("CD", "verdict", "target_status", "ns", "store", "EX", "contract_id", "permit_id", "actor", "step",
++                  "effect_ids")
++EVIDENCE_FIELDS = ("receipt_digests", "predicates", "lifecycle_mode", "lifecycle_evidence_digest",
++                   "issuer_attestation_digest", "evidence_digest", "evidence_bundle_digest")
++TRANSITION_FIELDS = ("from", "target")
++BODY_FIELDS = ("type", "v") + BINDING_FIELDS + EVIDENCE_FIELDS + TRANSITION_FIELDS + ("key_id", "issued_at")
++_POINT_FROM = ("counter", "version", "wal_head", "wal_sequence")
++_POINT_TARGET = ("version", "digest", "wal_head", "wal_sequence")
++
++
++class AttestationError(RuntimeError):
++    """The attestation is malformed, unauthenticated, unbound, stale or not acceptable."""
++
++
++def _canonical(value: Any) -> bytes:
++    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
++                      allow_nan=False).encode("utf-8")
++
++
++def _int(value: Any) -> bool:
++    return type(value) is int and value >= 0
++
++
++def _hex64(value: Any) -> bool:
++    return type(value) is str and len(value) == 64 and set(value) <= set("0123456789abcdef")
++
++
++def attestation_digest(att: Mapping[str, Any]) -> str:
++    return hashlib.sha256(_DOMAIN + _canonical(dict(att))).hexdigest()
++
++
++def _check_body(body: Mapping[str, Any]) -> None:
++    if not isinstance(body, Mapping) or set(body) != set(BODY_FIELDS):
++        raise AttestationError("attestation body fields are invalid")
++    if body["type"] != ATT_TYPE or type(body["v"]) is not int or body["v"] != ATT_VERSION:
++        raise AttestationError("attestation type or version is unsupported")
++    if body["verdict"] not in VERDICTS or body["target_status"] not in ("PASS", "BLOCKED", "INCONCLUSIVE"):
++        raise AttestationError("attestation verdict or target status is invalid")
++    if body["target_status"] == "PASS" and body["verdict"] != "ACCEPT":
++        raise AttestationError("a PASS target requires an ACCEPT verdict")
++    for name in ("CD", "evidence_digest", "evidence_bundle_digest", "lifecycle_evidence_digest",
++                 "issuer_attestation_digest"):
++        if not _hex64(body[name]):
++            raise AttestationError(f"attestation {name} is malformed")
++    for name in ("ns", "store", "EX", "contract_id", "permit_id", "actor", "lifecycle_mode", "key_id"):
++        if type(body[name]) is not str or not body[name]:
++            raise AttestationError(f"attestation {name} is malformed")
++    if not _int(body["step"]) or not _int(body["issued_at"]):
++        raise AttestationError("attestation step or issued_at is not a strict integer")
++    if type(body["effect_ids"]) is not list or len(body["effect_ids"]) != body["step"] \
++            or not all(type(e) is str for e in body["effect_ids"]):
++        raise AttestationError("attestation effect ids are invalid")
++    if type(body["receipt_digests"]) is not list or not all(_hex64(d) for d in body["receipt_digests"]):
++        raise AttestationError("attestation receipt digests are invalid")
++    if type(body["predicates"]) is not dict or not all(type(v) is bool for v in body["predicates"].values()):
++        raise AttestationError("attestation predicates are invalid")
++    if body["verdict"] == "ACCEPT" and not all(body["predicates"].values()):
++        raise AttestationError("an ACCEPT verdict with a failed predicate is contradictory")
++    frm, tgt = body["from"], body["target"]
++    if type(frm) is not dict or set(frm) != set(_POINT_FROM) or type(tgt) is not dict or set(tgt) != set(_POINT_TARGET):
++        raise AttestationError("attestation transition points are invalid")
++    if not all(_int(frm[k]) for k in ("counter", "version", "wal_sequence")) \
++            or not all(_int(tgt[k]) for k in ("version", "wal_sequence")):
++        raise AttestationError("attestation transition integers are invalid")
++    if not (frm["wal_head"] is None or _hex64(frm["wal_head"])) or not _hex64(tgt["wal_head"]) \
++            or not _hex64(tgt["digest"]):
++        raise AttestationError("attestation transition digests are invalid")
++    if tgt["version"] != frm["version"] + 1 or tgt["wal_sequence"] != frm["wal_sequence"] + 1:
++        raise AttestationError("attestation target is not the successor of its source point")
++
++
++def sign_attestation(private_key, body: Mapping[str, Any]) -> dict:
++    """Used by the M2 verifier principal (and tests). The body is validated first."""
++    _check_body(body)
++    return {"body": dict(body), "signature": private_key.sign(_DOMAIN + _canonical(dict(body))).hex()}
++
++
++def parse_keyring(entries: Any) -> dict:
++    """Pinned keyring (v4.1 §1.3): {key_id, pubkey, status, activated_at,
++    retired_at, revoked_at, compromised_since}, provisioned out of band."""
++    if type(entries) is not list or not entries:
++        raise AttestationError("keyring must be a non-empty list")
++    ring = {}
++    fields = {"key_id", "pubkey", "status", "activated_at", "retired_at", "revoked_at", "compromised_since"}
++    for e in entries:
++        if type(e) is not dict or set(e) != fields or e["status"] not in KEY_STATUSES:
++            raise AttestationError("keyring entry is malformed")
++        try:
++            parse_public_key(e["pubkey"], "keyring key")
++            if e["key_id"] != key_id_of(e["pubkey"]):
++                raise AttestationError("keyring key id does not match its key")
++        except IssuerLifecycleError as exc:
++            raise AttestationError(str(exc)) from None
++        if not _int(e["activated_at"]) or any(not (e[k] is None or _int(e[k]))
++                                              for k in ("retired_at", "revoked_at", "compromised_since")):
++            raise AttestationError("keyring entry times are invalid")
++        if (e["status"] == "RETIRED") != (e["retired_at"] is not None) \
++                or (e["status"] == "REVOKED") != (e["revoked_at"] is not None) \
++                or (e["compromised_since"] is not None and e["status"] != "REVOKED"):
++            raise AttestationError("keyring entry status and times disagree")
++        if e["key_id"] in ring:
++            raise AttestationError("keyring lists a key twice")
++        ring[e["key_id"]] = dict(e)
++    return ring
++
++
++def key_validity(ring: Mapping[str, Any], key_id: str, prepared_at: int) -> str:
++    """v4.1 §1.3 PV key-history table, evaluated at the anchor's prepared_at:
++    VALID, SUSPENDED (revoked, made at/after compromise: needs a witness) or
++    INVALID (unknown key, outside its window)."""
++    e = ring.get(key_id)
++    if e is None or not _int(prepared_at) or prepared_at < e["activated_at"]:
++        return "INVALID"
++    if e["status"] == "ACTIVE":
++        return "VALID"
++    if e["status"] == "RETIRED":
++        return "VALID" if prepared_at < e["retired_at"] else "INVALID"
++    since = e["compromised_since"] if e["compromised_since"] is not None else e["activated_at"]
++    return "VALID" if prepared_at < since else "SUSPENDED"
++
++
++def verify_attestation(att: Mapping[str, Any], ring: Mapping[str, Any], *, expected: Mapping[str, Any],
++                       now: int, max_age: int, max_skew: int, prepared_at: int | None = None,
++                       allow_suspended: bool = False) -> dict:
++    """Verify ``att`` against the pinned ``ring`` and the expected bindings.
++
++    ``expected`` must give every binding field, ``from``, ``target`` and
++    ``evidence_bundle_digest``. Time (B): at prepare, ``issued_at`` must be no
++    older than ``max_age`` and no more than ``max_skew`` ahead of ``now``;
++    later checks (confirm, Procedure V) pass the anchor's ``prepared_at`` and
++    the key is judged at that time, never at ``issued_at``.
++    Returns the verified body; raises AttestationError otherwise."""
++    if not _int(now) or not _int(max_age) or not _int(max_skew):
++        raise AttestationError("time parameters must be strict non-negative integers")
++    if type(att) is not dict or set(att) != {"body", "signature"}:
++        raise AttestationError("attestation fields are invalid")
++    body = att["body"]
++    _check_body(body)
++    e = ring.get(body["key_id"])
++    if e is None:
++        raise AttestationError("attestation key is not in the pinned keyring")
++    try:
++        sig = _strict_hex(att["signature"], 64, "attestation signature")
++        parse_public_key(e["pubkey"]).verify(sig, _DOMAIN + _canonical(dict(body)))
++    except IssuerLifecycleError as exc:
++        raise AttestationError(str(exc)) from None
++    except Exception:  # noqa: BLE001 - InvalidSignature
++        raise AttestationError("attestation signature is invalid") from None
++    for name in BINDING_FIELDS + TRANSITION_FIELDS + ("evidence_bundle_digest",):
++        if name not in expected:
++            raise AttestationError(f"expected binding {name} was not supplied")
++        if body[name] != expected[name]:
++            raise AttestationError(f"attestation {name} does not match (replayed or foreign attestation)")
++    if prepared_at is None:  # at prepare: freshness against the verifier-relayed clock
++        if body["issued_at"] > now + max_skew:
++            raise AttestationError("attestation issued_at is in the future beyond the allowed skew")
++        if now - body["issued_at"] > max_age:
++            raise AttestationError("attestation is older than the maximum attestation age")
++        when = now
++    else:
++        if not _int(prepared_at):
++            raise AttestationError("prepared_at is not a strict integer")
++        if body["issued_at"] > prepared_at + max_skew or prepared_at - body["issued_at"] > max_age:
++            raise AttestationError("attestation was not fresh when the anchor prepared the transition")
++        when = prepared_at
++    validity = key_validity(ring, body["key_id"], when)
++    if validity == "SUSPENDED" and allow_suspended:
++        return {**dict(body), "_key_validity": "SUSPENDED"}  # Procedure V then requires witnesses
++    if validity != "VALID":
++        raise AttestationError(f"attestation key is {validity} at the evaluated time")
++    return {**dict(body), "_key_validity": "VALID"}
++
++
++__all__ = ["ATT_TYPE", "AttestationError", "BODY_FIELDS", "VERDICTS", "attestation_digest", "key_validity",
++           "parse_keyring", "sign_attestation", "verify_attestation"]
+diff --git a/core/orchestrator.py b/core/orchestrator.py
+index bc36c9d..7faf201 100644
+--- a/core/orchestrator.py
++++ b/core/orchestrator.py
+@@ -242,7 +242,7 @@ def _completed_effect_ids(contract_id: str, actor: str, step: int) -> list[str]:
+ 
+ 
+ def verify_terminal_decision(aios_dir: str, contract_id: str, actor: str, permit_id: str,
+-                             state: Mapping[str, Any]) -> None:
++                             state: Mapping[str, Any], *, max_steps: int) -> None:
+     """Raise ``GovernedStateMismatch`` unless L3 agrees with the L6 terminal decision.
+ 
+     * PASS requires an L6 PASS decision for this execution whose step, effects,
+@@ -274,7 +274,10 @@ def verify_terminal_decision(aios_dir: str, contract_id: str, actor: str, permit
+                 and not isinstance(step, bool) else None,
+                 "history_digest": terminal_history_digest(state),
+                 "terminal_evidence_digest": terminal_evidence_digest(state),
+-                "caller_verification": caller_verification_evidence(state)}
++                "caller_verification": caller_verification_evidence(state),
++                # F-04 (v4.2): the cause is re-derived from authoritative L3, never
++                # trusted because the stored one is well formed.
++                "terminal_cause": terminal_cause(state, max_steps)}
+     for key, value in expected.items():
+         if decision.get(key) != value:
+             raise GovernedStateMismatch(f"L3 {status} does not match the L6 terminal decision ({key})")
+@@ -538,6 +541,7 @@ def run_governed_execution(*, executor: GovernedRuntimeExecutor, store: StateSto
+         except StoreIdentityError as exc:
+             raise AnchorError(f"authority store identity unavailable: {exc}") from exc
+         anchor = GovernedAnchor(client, store_id, execution_id, executor.aios_dir)
++        anchor.read_decision = lambda: read_terminal_decision(executor.aios_dir, execution_id)
+     except AttributeError:
+         anchor = None  # non-CAS store: _VersionedStore refuses it below
+     except AnchorError as exc:
+@@ -593,7 +597,7 @@ def run_governed_execution(*, executor: GovernedRuntimeExecutor, store: StateSto
+         verify_governed_l6_backing(executor.aios_dir, executor.contract_id, executor.actor,
+                                    executor.permit_id, state, bound_policy.max_steps)
+         verify_terminal_decision(executor.aios_dir, executor.contract_id, executor.actor,
+-                                 executor.permit_id, state)
++                                 executor.permit_id, state, max_steps=bound_policy.max_steps)
+ 
+     loaded = store.load()
+     if loaded is None:
+diff --git a/core/procedure_v.py b/core/procedure_v.py
+new file mode 100644
+index 0000000..b321261
+--- /dev/null
++++ b/core/procedure_v.py
+@@ -0,0 +1,194 @@
++"""D8b r3 protocol v4.2 (E6): Procedure V, the independent verification of a
++committed governed terminal (v4.1 §1.3, §1.4, §2, §4 I2/I3/I9/I13/I15).
++
++Procedure V is read-only. It takes the anchor's committed record (from a
++signature- and nonce-checked read), the L6 decision ``D``, the WAL records,
++the M2 attestation ``Att``, the evidence bundle and any re-verification
++witnesses, and returns one result:
++
++* ``GOVERNED_PASS``: every check below holds;
++* ``NOT_GOVERNED``: a PASS without an attestation (an ungoverned PASS is never
++  a governed PASS; DR-13 decides how consumers label it);
++* ``TERMINAL_NON_PASS``: a consistent BLOCKED / INCONCLUSIVE terminal;
++* ``BLOCKED``: anything missing, malformed, inconsistent, suspended or not
++  allowed by an Owner decision. Missing trust evidence never yields PASS.
++
++Checks: committed terminal; ``DD`` = digest(D) and status; D's core digest;
++WAL chain to the committed head carrying the committed state; projection Pi
++(L3 state re-derives D's step, effects, digests, caller evidence and cause);
++for PASS: ``Att`` signature, keyring, every binding (CD, target, from,
++execution, store, namespace, contract, permit, actor, step, effects), freshness
++at the anchor's ``prepared_at``, key history (RETIRED/REVOKED/compromise), the
++evidence bundle digest, and the lifecycle mode against the Owner-approved set
++(DR-15 OPEN: no approved set exists, so production calls return BLOCKED).
++Re-verification witnesses (``AIOS_CALLER_REVERIFICATION`` v1) are verified as
++specified; the anchor op that appends them is NOT implemented (see report).
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++from typing import Any, Iterable, Mapping
++
++from .anchor import digest
++from .durable_wal import DurableTransitionLog, WAL_GENESIS
++from .m2_attestation import AttestationError, _canonical, key_validity, verify_attestation
++
++WITNESS_TYPE = "AIOS_CALLER_REVERIFICATION"
++_WITNESS_DOMAIN = b"AIOS-CALLER-REVERIFICATION\x00v1\x00"
++_WITNESS_FIELDS = {"type", "v", "EX", "ns", "store", "DD", "CD", "committed_counter", "committed_version",
++                   "prepared_at", "original_key_id", "new_key_id", "evidence_bundle_digest", "verdict", "issued_at"}
++
++
++def evidence_bundle_digest(bundle: Mapping[str, Any]) -> str:
++    return hashlib.sha256(b"AIOS-EVIDENCE-BUNDLE\x00v1\x00" + _canonical(dict(bundle))).hexdigest()
++
++
++def sign_witness(private_key, body: Mapping[str, Any]) -> dict:
++    return {"body": dict(body), "signature": private_key.sign(_WITNESS_DOMAIN + _canonical(dict(body))).hex()}
++
++
++class _Blocked(Exception):
++    pass
++
++
++def _check_wal(records: list, committed: Mapping[str, Any]) -> Mapping[str, Any]:
++    prev = WAL_GENESIS
++    for index, rec in enumerate(records, start=1):
++        if not isinstance(rec, Mapping) or rec.get("sequence") != index or rec.get("prev") != prev \
++                or DurableTransitionLog.record_checksum(rec) != rec.get("checksum"):
++            raise _Blocked(f"WAL record {index} breaks the chain")
++        if (rec.get("wal_id"), rec.get("generation")) != (committed["wal_id"], committed["generation"]):
++            raise _Blocked(f"WAL record {index} has another WAL identity")
++        prev = rec["checksum"]
++    if len(records) != committed["wal_sequence"] or prev != committed["wal_head"]:
++        raise _Blocked("WAL does not end at the committed head")
++    last = records[-1]
++    payload = last.get("payload")
++    if last.get("transition") != "STATE_COMMITTED" or not isinstance(payload, Mapping) \
++            or payload.get("namespace") != "state" or digest(payload.get("state")) != committed["digest"]:
++        raise _Blocked("committed WAL record does not carry the committed state")
++    return last
++
++
++def _projection(state: Mapping[str, Any], decision: Mapping[str, Any], max_steps: int) -> None:
++    from .orchestrator import (caller_verification_evidence, derive_execution_id, derive_operation_identity,
++                               terminal_cause, terminal_evidence_digest, terminal_history_digest)
++    step = state.get("step")
++    if type(step) is not int or step < 0:
++        raise _Blocked("Pi: L3 step is invalid")
++    expected = {
++        "execution_id": derive_execution_id(decision["contract_id"], decision["actor"]),
++        "status": state.get("status"), "step": step, "contract_id": state.get("contract_id"),
++        "permit_id": state.get("permit_id"),
++        "effect_ids": [derive_operation_identity(decision["contract_id"], decision["actor"], k)["effect_id"]
++                       for k in range(step)],
++        "history_digest": terminal_history_digest(state), "terminal_evidence_digest": terminal_evidence_digest(state),
++        "caller_verification": caller_verification_evidence(state), "terminal_cause": terminal_cause(state, max_steps)}
++    for key, value in expected.items():
++        if decision.get(key) != value:
++            raise _Blocked(f"Pi: L3 does not project to the L6 decision ({key})")
++    if state.get("execution_id") not in (None, expected["execution_id"]) or state.get("actor") not in (None, decision["actor"]):
++        raise _Blocked("Pi: L3 identity differs from the L6 decision")
++
++
++def _witnesses(witnesses: Iterable[Mapping[str, Any]], ring, *, body, dd, committed, record, prepared_at, ns, bundle_digest):
++    accepted, rejected = 0, 0
++    for w in witnesses:
++        if type(w) is not dict or set(w) != {"body", "signature"} or type(w["body"]) is not dict \
++                or set(w["body"]) != _WITNESS_FIELDS or w["body"]["type"] != WITNESS_TYPE or w["body"]["v"] != 1:
++            raise _Blocked("re-verification witness is malformed")
++        b = w["body"]
++        if (b["EX"], b["ns"], b["store"], b["DD"], b["CD"], b["committed_version"], b["prepared_at"],
++                b["original_key_id"], b["evidence_bundle_digest"]) != (
++                body["EX"], ns, body["store"], dd, body["CD"], committed["version"], prepared_at, body["key_id"],
++                bundle_digest):
++            raise _Blocked("re-verification witness is bound to another decision")
++        if b["new_key_id"] == b["original_key_id"] or b["verdict"] not in ("ACCEPT", "REJECT"):
++            raise _Blocked("re-verification witness key or verdict is invalid")
++        entry = ring.get(b["new_key_id"])
++        if entry is None or key_validity(ring, b["new_key_id"], b["issued_at"]) != "VALID" \
++                or entry["status"] == "REVOKED":
++            raise _Blocked("re-verification witness key is not trusted")
++        from .issuer_lifecycle import _strict_hex, parse_public_key
++        try:
++            parse_public_key(entry["pubkey"]).verify(_strict_hex(w["signature"], 64, "witness signature"),
++                                                     _WITNESS_DOMAIN + _canonical(b))
++        except Exception:  # noqa: BLE001
++            raise _Blocked("re-verification witness signature is invalid") from None
++        if b["verdict"] == "REJECT":
++            rejected += 1
++        else:
++            accepted += 1
++    if rejected:
++        raise _Blocked("a re-verification witness REJECTED the decision (permanent)")
++    if not accepted:
++        raise _Blocked("the attestation key was compromised at prepare time and no ACCEPT witness exists")
++
++
++def procedure_v(*, record: Mapping[str, Any], namespace: str, store_id: str, decision: Mapping[str, Any] | None,
++                wal_records: list, attestation: Mapping[str, Any] | None, evidence_bundle: Mapping[str, Any] | None,
++                keyring: Mapping[str, Any] | None, witnesses: list | None, max_steps: int, max_age: int,
++                max_skew: int, accepted_lifecycle_modes: frozenset | None) -> dict:
++    """Return {"result", "status", "reasons"}; never raises for bad evidence."""
++    status = None
++    try:
++        if not isinstance(record, Mapping) or record.get("pending") is not None:
++            raise _Blocked("anchor record is missing or a write is still pending")
++        committed = record["committed"]
++        status = committed.get("terminal_status")
++        if status is None:
++            raise _Blocked("the anchor holds no committed terminal")
++        if decision is None:
++            raise _Blocked("the L6 terminal decision is missing")
++        from .effect_authority import decision_core_digest
++        dd = digest(dict(decision))
++        if dd != committed["terminal_decision_digest"] or decision.get("status") != status:
++            raise _Blocked("the L6 decision is not the anchored decision")
++        if decision.get("store_id") != store_id or decision.get("decision_core_digest") != decision_core_digest(decision):
++            raise _Blocked("the L6 decision core or store binding is invalid")
++        last = _check_wal(list(wal_records), committed)
++        _projection(last["payload"]["state"], decision, max_steps)
++        if status != "PASS":
++            return {"result": "TERMINAL_NON_PASS", "status": status, "reasons": []}
++        if attestation is None:
++            return {"result": "NOT_GOVERNED", "status": status,
++                    "reasons": ["PASS has no M2 attestation (ungoverned PASS)"]}
++        if keyring is None:
++            raise _Blocked("no pinned M2 keyring")
++        if evidence_bundle is None:
++            raise _Blocked("the evidence bundle is missing")
++        bundle_digest = evidence_bundle_digest(evidence_bundle)
++        prepared_at = committed.get("prepared_at")
++        n_wit = len(witnesses or [])
++        prev = last["prev"]
++        expected = {
++            "CD": decision["decision_core_digest"], "verdict": "ACCEPT", "target_status": "PASS", "ns": namespace,
++            "store": store_id, "EX": decision["execution_id"], "contract_id": decision["contract_id"],
++            "permit_id": decision["permit_id"], "actor": decision["actor"], "step": decision["step"],
++            "effect_ids": decision["effect_ids"],
++            "from": {"counter": record["counter"] - 2 - n_wit, "version": committed["version"] - 1,
++                     "wal_head": None if prev == WAL_GENESIS else prev, "wal_sequence": committed["wal_sequence"] - 1},
++            "target": {"version": committed["version"], "digest": committed["digest"],
++                       "wal_head": committed["wal_head"], "wal_sequence": committed["wal_sequence"]},
++            "evidence_bundle_digest": bundle_digest}
++        try:
++            body = verify_attestation(attestation, keyring, expected=expected, now=prepared_at or 0, max_age=max_age,
++                                      max_skew=max_skew, prepared_at=prepared_at, allow_suspended=True)
++        except AttestationError as exc:
++            raise _Blocked(f"attestation: {exc}") from None
++        if body["evidence_digest"] != decision["caller_verification"]["evidence_digest"]:
++            raise _Blocked("attestation evidence digest differs from the L6 caller evidence")
++        if accepted_lifecycle_modes is None or body["lifecycle_mode"] not in accepted_lifecycle_modes:
++            raise _Blocked("lifecycle mode is not Owner-approved (DR-15 OPEN)")
++        if body["_key_validity"] == "SUSPENDED":
++            _witnesses(witnesses or [], keyring, body=body, dd=dd, committed=committed, record=record,
++                       prepared_at=prepared_at, ns=namespace, bundle_digest=bundle_digest)
++        return {"result": "GOVERNED_PASS", "status": status, "reasons": []}
++    except _Blocked as exc:
++        return {"result": "BLOCKED", "status": status, "reasons": [str(exc)]}
++    except (KeyError, TypeError, ValueError) as exc:
++        return {"result": "BLOCKED", "status": status, "reasons": [f"malformed input: {type(exc).__name__}: {exc}"]}
++
++
++__all__ = ["WITNESS_TYPE", "evidence_bundle_digest", "procedure_v", "sign_witness"]
+diff --git a/tests/test_d8b_terminal_authority.py b/tests/test_d8b_terminal_authority.py
+index eb93bfc..44e6587 100644
+--- a/tests/test_d8b_terminal_authority.py
++++ b/tests/test_d8b_terminal_authority.py
+@@ -215,8 +215,9 @@ def test_residual_same_uid_forgery_of_l6_decision_and_l3_is_accepted(tmp_path):
+     record.update({"status": "PASS", "history_digest": terminal_history_digest(forged),
+                    "terminal_evidence_digest": terminal_evidence_digest(forged),
+                    "caller_verification": caller_verification_evidence(forged),
+-                   "terminal_cause": {"kind": "VERIFIED_PASS", "detail_digest": "9" * 64}})
+-    # v4.2: decision_core_digest is an unkeyed digest, not writer authentication:
++                   "terminal_cause": __import__("core.orchestrator", fromlist=["x"]).terminal_cause(forged, 1)})
++    # F-04: the cause must equal the one re-derived from L3, so the attacker
++    # derives it too. v4.2: decision_core_digest is an unkeyed digest, not writer authentication:
+     # the same-UID attacker simply recomputes it.
+     record["decision_core_digest"] = ea.decision_core_digest(record)
+     Path(path).write_text(canonical_json(record))
+@@ -224,7 +225,8 @@ def test_residual_same_uid_forgery_of_l6_decision_and_l3_is_accepted(tmp_path):
+     # This module runs with anchor ADOPTION: the attacker also re-baselines the
+     # anchor (operator power / same-UID anchor). Without that, the anchor blocks
+     # it (tests/test_d8b_r3_verifier.py).
+-    assert governed(world, Adapter(), WalStateStore(str(tmp_path / "s.json")))["status"] == "PASS"
++    _r = governed(world, Adapter(), WalStateStore(str(tmp_path / "s.json")))
++    assert _r["status"] == "PASS", _r.get("block_reason")
+ 
+ 
+ def test_forged_l6_pass_that_keeps_the_recorded_veto_is_refused(tmp_path):
+diff --git a/tests/test_d8b_v42_findings.py b/tests/test_d8b_v42_findings.py
+new file mode 100644
+index 0000000..18cfe8c
+--- /dev/null
++++ b/tests/test_d8b_v42_findings.py
+@@ -0,0 +1,425 @@
++"""D8b r3 v4.2 audit findings F-01..F-05 (AUTHOR-EXECUTED).
++
++Each finding has positive, negative and (where it applies) crash tests; every
++failure path is asserted to fail closed."""
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import sys
++import textwrap
++from pathlib import Path
++
++import pytest
++from cryptography.hazmat.primitives import serialization
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++
++import core.effect_authority as ea
++import core.issuer_lifecycle as il
++import core.orchestrator as orch
++from core.anchor import AnchorStuck, GovernedAnchor
++from core.anchor_service import AnchorState, init
++from core.durable_wal import DurableTransitionLog, DurableWalIntegrityError, WAL_GENESIS
++from core.mutation import canonical_json
++from core.wal_state_store import WalStateStore
++from tests.test_d8b_r3_crash import _anchor_record, _child, _decision, _q_path
++from tests.test_ws_a_authority_state import Adapter, governed, make_world
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++# ----------------------------------------------------------------- F-01 ----
++
++def _k4(tmp_path):
++    """WAL record durable, terminal confirm never sent."""
++    assert _child(tmp_path, "run", "anchor_confirm_before", 2) is None
++    record, world = _anchor_record(tmp_path)
++    assert record["pending"]["terminal_status"] == "PASS"
++    return world
++
++
++def _decision_file(world):
++    return Path(world["aios"]) / ea._terminal_rel(orch.derive_execution_id(world["contract_id"], world["actor"]))
++
++
++def _assert_held(tmp_path, why):
++    resumed = _child(tmp_path, "resume")
++    assert resumed["status"] == "BLOCKED" and resumed["calls"] == 0, resumed
++    assert "refusing to confirm a terminal pending point" in resumed["reason"] and why in resumed["reason"], resumed
++    record, world = _anchor_record(tmp_path)
++    assert record["pending"]["terminal_status"] == "PASS"   # neither confirmed nor aborted
++    assert record["committed"]["terminal_status"] is None
++    assert _q_path(world).exists()                          # Q kept for the operator
++
++
++def test_f01_positive_k4_confirms_when_l6_and_wal_match(tmp_path):
++    world = _k4(tmp_path)
++    resumed = _child(tmp_path, "resume")
++    assert resumed["status"] == "PASS" and resumed["calls"] == 0, resumed
++    assert not _q_path(world).exists()
++
++
++def test_f01_missing_l6_decision_blocks_confirm_and_keeps_q(tmp_path):
++    world = _k4(tmp_path)
++    saved = _decision_file(world).read_bytes()
++    _decision_file(world).unlink()
++    _assert_held(tmp_path, "missing")
++    _decision_file(world).write_bytes(saved)  # regression: restoring the exact decision completes it
++    assert _child(tmp_path, "resume")["status"] == "PASS"
++
++
++def test_f01_l6_decision_with_another_digest_blocks_confirm(tmp_path):
++    world = _k4(tmp_path)
++    record = json.loads(_decision_file(world).read_text())
++    record["decided_at"] = record["decided_at"] + 1.0  # still a valid L6 record, but not the anchored bytes
++    _decision_file(world).write_text(canonical_json(record))
++    _assert_held(tmp_path, "differs from the anchored digest")
++
++
++def test_f01_unreadable_l6_decision_blocks_confirm(tmp_path):
++    world = _k4(tmp_path)
++    _decision_file(world).write_text("{not json")
++    resumed = _child(tmp_path, "resume")  # refused before or at the confirm gate: both fail closed
++    assert resumed["status"] == "BLOCKED" and resumed["calls"] == 0 and "unreadable" in resumed["reason"], resumed
++    record, world = _anchor_record(tmp_path)
++    assert record["pending"]["terminal_status"] == "PASS" and record["committed"]["terminal_status"] is None
++    assert _q_path(world).exists()
++
++
++class _Replay:
++    def __init__(self, records):
++        self.records = records
++
++
++def _anchor_with_pending(decision, pending_digest="d" * 64, status="PASS"):
++    a = GovernedAnchor.__new__(GovernedAnchor)
++    a.aios_dir, a.store_id, a.execution_id, a.record = None, "AS-" + "1" * 32, "EX-" + "2" * 64, None
++    a.read_decision = lambda: decision
++    from core.anchor import digest
++    pending = {"terminal_status": status, "terminal_decision_digest": digest(dict(decision)) if decision else None,
++               "digest": pending_digest}
++    return a, pending
++
++
++@pytest.mark.parametrize("change,why", [
++    (lambda d: d.update(execution_id="EX-" + "3" * 64), "another execution or store"),
++    (lambda d: d.update(store_id="AS-" + "4" * 32), "another execution or store"),
++])
++def test_f01_foreign_binding_is_refused(change, why):
++    decision = {"status": "PASS", "execution_id": "EX-" + "2" * 64, "store_id": "AS-" + "1" * 32}
++    change(decision)
++    a, pending = _anchor_with_pending(decision)
++    with pytest.raises(AnchorStuck, match=why):
++        a._check_terminal_before_confirm(None, pending)
++
++
++def test_f01_status_mismatch_is_refused():
++    decision = {"status": "BLOCKED", "execution_id": "EX-" + "2" * 64, "store_id": "AS-" + "1" * 32}
++    a, pending = _anchor_with_pending(decision)
++    with pytest.raises(AnchorStuck, match="terminal status"):
++        a._check_terminal_before_confirm(None, pending)
++
++
++def test_f01_wal_record_not_carrying_the_anchored_state_is_refused():
++    from core.anchor import digest
++    decision = {"status": "PASS", "execution_id": "EX-" + "2" * 64, "store_id": "AS-" + "1" * 32}
++    a, pending = _anchor_with_pending(decision, pending_digest=digest({"n": 1}))
++    wal = {"replay": _Replay([{"transition": "STATE_COMMITTED", "payload": {"namespace": "state", "state": {"n": 2}}}])}
++    with pytest.raises(AnchorStuck, match="does not carry the anchored terminal state"):
++        a._check_terminal_before_confirm(wal, pending)
++    wal = {"replay": _Replay([{"transition": "STATE_COMMITTED", "payload": {"namespace": "state", "state": {"n": 1}}}])}
++    a._check_terminal_before_confirm(wal, pending)  # positive
++
++
++# ----------------------------------------------------------------- F-02 ----
++
++AS, EX = "AS-" + "2" * 32, "EX-" + "1" * 64
++
++
++def _record(version=2, generation=1):
++    body = {"version": version, "sequence": 1, "transition": "STATE_COMMITTED",
++            "payload": {"namespace": "state", "state": {"n": 1}}, "wal_id": "c" * 32, "generation": generation,
++            "prev": WAL_GENESIS}
++    return {**body, "checksum": DurableTransitionLog._checksum_v2(body)}
++
++
++@pytest.mark.parametrize("version,generation,match", [
++    (3, 1, "version"), (1, 1, "version"), (True, 1, "version"),
++    (2, 2, "generation"), (2, 0, "generation"),
++])
++def test_f02_service_refuses_unsupported_records_before_any_pending_state(tmp_path, version, generation, match):
++    init(str(tmp_path / "a"))
++    st = AnchorState(str(tmp_path / "a"))
++    st.enroll("ns", AS)
++    req = {"op": "begin", "namespace": "ns", "nonce": "b" * 32, "store_id": AS, "execution_id": EX}
++    rec = st.handle(req)["body"]["record"]
++    from core.anchor import digest
++    wal = _record(version, generation)
++    pending = {"version": 1, "digest": digest({"n": 1}), "terminal_status": None, "terminal_decision_digest": None,
++               "prev_wal_head": None, "prev_wal_sequence": 0, "target_wal_id": "c" * 32,
++               "target_generation": generation if type(generation) is int and generation >= 1 else 1,
++               "target_wal_head": wal["checksum"], "target_wal_sequence": 1}
++    body = st.handle({**req, "op": "prepare", "expected_counter": rec["counter"], "pending": pending,
++                      "wal_record": wal})["body"]
++    assert body["ok"] is False and match in body["error"], body
++    assert st.handle({**req, "op": "read"})["body"]["record"]["pending"] is None  # nothing pending created
++
++
++def test_f02_service_accepts_the_supported_record(tmp_path):
++    init(str(tmp_path / "a"))
++    st = AnchorState(str(tmp_path / "a"))
++    st.enroll("ns", AS)
++    req = {"op": "begin", "namespace": "ns", "nonce": "b" * 32, "store_id": AS, "execution_id": EX}
++    rec = st.handle(req)["body"]["record"]
++    from core.anchor import digest
++    wal = _record()
++    pending = {"version": 1, "digest": digest({"n": 1}), "terminal_status": None, "terminal_decision_digest": None,
++               "prev_wal_head": None, "prev_wal_sequence": 0, "target_wal_id": "c" * 32, "target_generation": 1,
++               "target_wal_head": wal["checksum"], "target_wal_sequence": 1}
++    body = st.handle({**req, "op": "prepare", "expected_counter": rec["counter"], "pending": pending,
++                      "wal_record": wal})["body"]
++    assert body["ok"], body
++
++
++@pytest.mark.parametrize("field,value", [("version", 3), ("version", True), ("generation", 2),
++                                          ("generation", True), ("sequence", True)])
++def test_f02_writer_refuses_altered_records_even_with_a_valid_checksum(tmp_path, field, value):
++    store = WalStateStore(str(tmp_path / "u.json"))
++    rec = store.prepare_save_if({"n": 1}, 0)
++    body = {k: v for k, v in rec.items() if k != "checksum"}
++    body[field] = value
++    forged = {**body, "checksum": DurableTransitionLog._checksum_v2(body)}
++    with pytest.raises(DurableWalIntegrityError):
++        store.wal.append_prepared(forged, lambda r: None)
++    assert store.wal.replay().records == [] or len(store.wal.replay().records) == 0
++    store.commit_prepared(rec, 0)  # positive: the genuine record is written
++
++
++# ----------------------------------------------------------------- F-03 ----
++
++def _hex(key):
++    return key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
++
++
++@pytest.mark.parametrize("value", [
++    "AB" * 32, "ab" * 31, "ab" * 33, " " + "ab" * 32, "0x" + "ab" * 31, "ab" * 32 + "\n", 123, None, b"ab" * 32,
++])
++def test_f03_public_keys_are_parsed_strictly(value):
++    with pytest.raises(il.IssuerLifecycleError):
++        il.parse_public_key(value)
++
++
++def test_f03_valid_key_parses():
++    il.parse_public_key(_hex(Ed25519PrivateKey.generate()))
++
++
++@pytest.fixture
++def life(tmp_path, monkeypatch):
++    monkeypatch.setenv(il.TEST_ONLY_ENV, "1")
++    authority = Ed25519PrivateKey.generate()
++    return {"authority": authority, "pub": _hex(authority),
++            "store": il.LifecycleStore(str(tmp_path / "log.json"), _hex(authority),
++                                       il.FileHeadCommitment(str(tmp_path / "head.json"))),
++            "tmp": tmp_path}
++
++
++def _enroll(life, entries, at=1000):
++    return il.make_entry(life["authority"], entries, event="ENROLL", public_key=_hex(Ed25519PrivateKey.generate()),
++                         valid_from=at, valid_until=None, at=at)
++
++
++@pytest.mark.parametrize("field,value", [
++    ("seq", True), ("seq", 1.0), ("seq", "1"), ("at", True), ("valid_from", -1), ("valid_until", 1.5),
++    ("public_key", "AB" * 32), ("signature", None),
++])
++def test_f03_entries_with_loose_types_or_encodings_are_refused(life, field, value):
++    entry = _enroll(life, [])
++    life["store"].append(entry)
++    bad = dict(entry, **{field: value})
++    with pytest.raises(il.IssuerLifecycleError):
++        il.verify_log([bad], life["pub"], life["store"].commitment)
++
++
++def test_f03_uppercase_signature_is_refused(life):
++    entry = _enroll(life, [])
++    life["store"].append(entry)
++    with pytest.raises(il.IssuerLifecycleError, match="signature"):
++        il.verify_log([dict(entry, signature=entry["signature"].upper())], life["pub"], life["store"].commitment)
++
++
++def test_f03_authority_key_is_parsed_strictly(life):
++    life["store"].append(_enroll(life, []))
++    entries, _ = life["store"].load()
++    with pytest.raises(il.IssuerLifecycleError):
++        il.verify_log(entries, life["pub"].upper(), life["store"].commitment)
++
++
++# ----------------------------------------------------------------- F-04 ----
++
++def _vetoed(tmp_path):
++    world = make_world(tmp_path / "aios")
++    store = WalStateStore(str(tmp_path / "s.json"))
++    governed(world, Adapter(), store, verifier=lambda r, s: {"verified": False, "evidence": "veto"})
++    return world, store
++
++
++def _verify(world, store):
++    orch.verify_terminal_decision(world["aios"], world["contract_id"], world["actor"], world["permit_id"],
++                                  store.load(), max_steps=1)
++
++
++def test_f04_positive_recorded_cause_equals_the_rederived_cause(tmp_path):
++    world, store = _vetoed(tmp_path)
++    _verify(world, store)
++
++
++@pytest.mark.parametrize("kind", ["POLICY_TERMINAL", "EXECUTION_FAILURE", "BUDGET_EXHAUSTED", "AUTHORITY_BLOCK"])
++def test_f04_well_formed_but_different_cause_is_refused(tmp_path, kind):
++    world, store = _vetoed(tmp_path)
++    path = _decision_file(world)
++    record = json.loads(path.read_text())
++    record["terminal_cause"] = {"kind": kind, "detail_digest": record["terminal_cause"]["detail_digest"]}
++    record["decision_core_digest"] = ea.decision_core_digest(record)  # consistent, self-signed shape
++    path.write_text(canonical_json(record))
++    with pytest.raises(orch.GovernedStateMismatch, match="terminal_cause"):
++        _verify(world, store)
++
++
++def test_f04_same_kind_with_another_detail_digest_is_refused(tmp_path):
++    world, store = _vetoed(tmp_path)
++    path = _decision_file(world)
++    record = json.loads(path.read_text())
++    record["terminal_cause"]["detail_digest"] = "0" * 64
++    record["decision_core_digest"] = ea.decision_core_digest(record)
++    path.write_text(canonical_json(record))
++    with pytest.raises(orch.GovernedStateMismatch, match="terminal_cause"):
++        _verify(world, store)
++
++
++def test_f04_mismatch_on_resume_fails_closed(tmp_path):
++    world, store = _vetoed(tmp_path)
++    path = _decision_file(world)
++    record = json.loads(path.read_text())
++    record["terminal_cause"]["detail_digest"] = "0" * 64
++    record["decision_core_digest"] = ea.decision_core_digest(record)
++    path.write_text(canonical_json(record))
++    adapter = Adapter()
++    result = governed(world, adapter, WalStateStore(str(tmp_path / "s.json")))
++    assert result["status"] == "BLOCKED" and adapter.calls == 0, result
++
++
++# ----------------------------------------------------------------- F-05 ----
++
++def test_f05_crash_between_log_and_commitment_rolls_forward(life, monkeypatch):
++    life["store"].append(_enroll(life, []))
++    entries, _ = life["store"].load()
++    nxt = _enroll(life, entries, at=2000)
++
++    def dies(*a, **k):
++        raise KeyboardInterrupt("power loss after the log fsync")
++
++    with monkeypatch.context() as m:
++        m.setattr(il.FileHeadCommitment, "advance", dies)
++        with pytest.raises(KeyboardInterrupt):
++            life["store"].append(nxt)
++    assert life["store"].commitment.read()[0] == 1           # head not advanced
++    with pytest.raises(il.IssuerLifecycleError, match="never recorded"):
++        il.verify_log(life["store"]._read(), life["pub"], life["store"].commitment)  # strict verify still refuses
++    entries, keys = life["store"].load()                     # recovery: roll forward exactly one entry
++    assert len(entries) == 2 and life["store"].commitment.read()[0] == 2 and len(keys) == 2
++    assert life["store"].load()[0] == entries                # idempotent
++
++
++def test_f05_crash_during_log_write_keeps_the_old_log(life):
++    life["store"].append(_enroll(life, []))
++    Path(life["store"].path + ".tmp").write_text("partial")
++    entries, _ = life["store"].load()
++    assert len(entries) == 1 and not Path(life["store"].path + ".tmp").exists()
++
++
++def test_f05_two_uncommitted_entries_are_refused(life):
++    life["store"].append(_enroll(life, []))
++    entries = life["store"]._read()
++    e2 = _enroll(life, entries, 2000)
++    e3 = _enroll(life, entries + [e2], 3000)
++    life["store"]._write(entries + [e2, e3])
++    with pytest.raises(il.IssuerLifecycleError, match="never recorded"):
++        life["store"].load()
++    assert life["store"].commitment.read()[0] == 1
++
++
++def test_f05_unsigned_extra_entry_is_not_rolled_forward(life):
++    life["store"].append(_enroll(life, []))
++    entries = life["store"]._read()
++    rogue = il.make_entry(Ed25519PrivateKey.generate(), entries, event="ENROLL",
++                          public_key=_hex(Ed25519PrivateKey.generate()), valid_from=2000, valid_until=None, at=2000)
++    life["store"]._write(entries + [rogue])
++    with pytest.raises(il.IssuerLifecycleError, match="signature"):
++        life["store"].load()
++    assert life["store"].commitment.read()[0] == 1
++
++
++def test_f05_forked_extra_entry_is_not_rolled_forward(life):
++    life["store"].append(_enroll(life, []))
++    life["store"].append(_enroll(life, life["store"]._read(), 2000))
++    entries = life["store"]._read()
++    other = _enroll(life, entries[:1], 2500)
++    life["store"]._write([entries[0], other, _enroll(life, [entries[0], other], 3000)])
++    with pytest.raises(il.IssuerLifecycleError, match="fork"):
++        life["store"].load()
++
++
++def test_f05_restored_backup_is_still_refused(life):
++    life["store"].append(_enroll(life, []))
++    backup = life["store"]._read()
++    life["store"].append(_enroll(life, backup, 2000))
++    life["store"]._write(backup)
++    with pytest.raises(il.IssuerLifecycleError, match="rollback"):
++        life["store"].load()
++
++
++def test_f05_unavailable_commitment_stays_blocked(life):
++    life["store"].append(_enroll(life, []))
++    life["store"].commitment = il.UnavailableHeadCommitment()
++    with pytest.raises(il.IssuerLifecycleUnavailable):
++        life["store"].load()
++
++
++CHILD = """
++import os, signal, sys
++os.environ["AIOS_ISSUER_LIFECYCLE_TEST_ONLY"] = "1"
++import core.issuer_lifecycle as il
++from cryptography.hazmat.primitives import serialization
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++d, auth_hex_file, mode = sys.argv[1:4]
++raw = bytes.fromhex(open(auth_hex_file).read())
++auth = Ed25519PrivateKey.from_private_bytes(raw)
++pub = auth.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
++store = il.LifecycleStore(d + "/log.json", pub, il.FileHeadCommitment(d + "/head.json"))
++entries, _ = store.load()
++new = Ed25519PrivateKey.generate().public_key().public_bytes(serialization.Encoding.Raw,
++                                                             serialization.PublicFormat.Raw).hex()
++entry = il.make_entry(auth, entries, event="ENROLL", public_key=new, valid_from=1000 + len(entries),
++                      valid_until=None, at=1000 + len(entries))
++if mode == "kill":
++    il.FileHeadCommitment.advance = lambda *a, **k: os.kill(os.getpid(), signal.SIGKILL)
++store.append(entry)
++print(len(store.load()[0]))
++"""
++
++
++def test_f05_sigkill_between_log_fsync_and_commitment_is_recoverable(tmp_path):
++    key = Ed25519PrivateKey.generate()
++    (tmp_path / "auth").write_text(key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
++                                                     serialization.NoEncryption()).hex())
++    env = {**os.environ, "PYTHONPATH": str(ROOT)}
++
++    def run(mode):
++        return subprocess.run([sys.executable, "-c", textwrap.dedent(CHILD), str(tmp_path), str(tmp_path / "auth"),
++                               mode], cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=60)
++
++    assert run("ok").stdout.strip() == "1"
++    assert run("kill").returncode == -9
++    out = run("ok")  # recovers the killed append, then appends one more
++    assert out.returncode == 0 and out.stdout.strip() == "3", out.stderr[-2000:]
+diff --git a/tests/test_d8b_v42_m2_procedure_v.py b/tests/test_d8b_v42_m2_procedure_v.py
+new file mode 100644
+index 0000000..6d729f2
+--- /dev/null
++++ b/tests/test_d8b_v42_m2_procedure_v.py
+@@ -0,0 +1,301 @@
++"""D8b r3 v4.2: M2 attestation (incl. B time rules) and Procedure V (AUTHOR-EXECUTED).
++
++These exercise the libraries with a TEST verifier key. No deployed M2 verifier
++principal exists (Host/Reviewer OPEN), and no lifecycle mode is Owner-approved
++(DR-15 OPEN), so production Procedure V returns BLOCKED for every PASS."""
++from __future__ import annotations
++
++import copy
++
++import pytest
++from cryptography.hazmat.primitives import serialization
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++
++import core.effect_authority as ea
++import core.m2_attestation as m2
++from core.anchor import AnchorClient
++from core.issuer_lifecycle import key_id_of
++from core.orchestrator import derive_execution_id
++from core.procedure_v import evidence_bundle_digest, procedure_v, sign_witness
++from core.wal_state_store import WalStateStore
++from tests.test_ws_a_authority_state import Adapter, governed, make_world
++
++T = 1_800_000_000
++
++
++def _hex(k):
++    return k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
++
++
++def _entry(k, status="ACTIVE", activated=0, retired=None, revoked=None, since=None):
++    return {"key_id": key_id_of(_hex(k)), "pubkey": _hex(k), "status": status, "activated_at": activated,
++            "retired_at": retired, "revoked_at": revoked, "compromised_since": since}
++
++
++def _body(**over):
++    b = {"type": m2.ATT_TYPE, "v": 1, "CD": "a" * 64, "verdict": "ACCEPT", "target_status": "PASS", "ns": "ns",
++         "store": "AS-" + "1" * 32, "EX": "EX-" + "2" * 64, "contract_id": "CT-x", "permit_id": "PT-y",
++         "actor": "agent", "step": 1, "effect_ids": ["EF-" + "3" * 64], "receipt_digests": ["4" * 64],
++         "predicates": {"receipt_valid": True}, "lifecycle_mode": "TEST", "lifecycle_evidence_digest": "5" * 64,
++         "issuer_attestation_digest": "6" * 64, "evidence_digest": "7" * 64, "evidence_bundle_digest": "8" * 64,
++         "from": {"counter": 3, "version": 2, "wal_head": "9" * 64, "wal_sequence": 2},
++         "target": {"version": 3, "digest": "b" * 64, "wal_head": "c" * 64, "wal_sequence": 3},
++         "key_id": None, "issued_at": T}
++    b.update(over)
++    return b
++
++
++@pytest.fixture
++def v():
++    k = Ed25519PrivateKey.generate()
++    return {"key": k, "ring": m2.parse_keyring([_entry(k)]), "kid": key_id_of(_hex(k))}
++
++
++def _att(vv, **over):
++    return m2.sign_attestation(vv["key"], _body(**{"key_id": vv["kid"], **over}))
++
++
++def _expected(**over):
++    b = _body()
++    e = {k: b[k] for k in m2.BINDING_FIELDS + m2.TRANSITION_FIELDS + ("evidence_bundle_digest",)}
++    e.update(over)
++    return e
++
++
++def test_m2_positive_at_prepare(v):
++    body = m2.verify_attestation(_att(v), v["ring"], expected=_expected(), now=T + 10, max_age=60, max_skew=5)
++    assert body["_key_validity"] == "VALID"
++
++
++@pytest.mark.parametrize("now,match", [(T + 61, "older"), (T - 6, "future")])
++def test_b_stale_or_future_attestation_is_refused_at_prepare(v, now, match):
++    with pytest.raises(m2.AttestationError, match=match):
++        m2.verify_attestation(_att(v), v["ring"], expected=_expected(), now=now, max_age=60, max_skew=5)
++
++
++@pytest.mark.parametrize("prepared_at,ok", [(T + 60, True), (T + 61, False), (T - 5, True), (T - 6, False)])
++def test_b_later_checks_judge_freshness_at_prepared_at(v, prepared_at, ok):
++    call = lambda: m2.verify_attestation(_att(v), v["ring"], expected=_expected(), now=T + 10 ** 6, max_age=60,
++                                         max_skew=5, prepared_at=prepared_at)
++    if ok:
++        call()  # a much later re-check still passes: the anchor's prepared_at decides
++    else:
++        with pytest.raises(m2.AttestationError, match="not fresh"):
++            call()
++
++
++@pytest.mark.parametrize("bad", [None, -1, True, 1.5])
++def test_b_time_parameters_are_required_strict_ints(v, bad):
++    with pytest.raises(m2.AttestationError, match="time parameters"):
++        m2.verify_attestation(_att(v), v["ring"], expected=_expected(), now=T, max_age=bad, max_skew=5)
++
++
++@pytest.mark.parametrize("field,value", [
++    ("CD", "f" * 64), ("ns", "other"), ("store", "AS-" + "9" * 32), ("EX", "EX-" + "9" * 64), ("step", 2),
++    ("effect_ids", []), ("actor", "x"), ("permit_id", "PT-z"), ("contract_id", "CT-z"),
++    ("from", {"counter": 4, "version": 2, "wal_head": "9" * 64, "wal_sequence": 2}),
++    ("target", {"version": 3, "digest": "e" * 64, "wal_head": "c" * 64, "wal_sequence": 3}),
++    ("evidence_bundle_digest", "0" * 64),
++])
++def test_m2_replayed_or_foreign_attestation_is_refused(v, field, value):
++    with pytest.raises(m2.AttestationError, match="does not match"):
++        m2.verify_attestation(_att(v), v["ring"], expected=_expected(**{field: value}), now=T, max_age=60, max_skew=5)
++
++
++def test_m2_missing_expected_binding_is_refused(v):
++    e = _expected()
++    e.pop("CD")
++    with pytest.raises(m2.AttestationError, match="not supplied"):
++        m2.verify_attestation(_att(v), v["ring"], expected=e, now=T, max_age=60, max_skew=5)
++
++
++@pytest.mark.parametrize("over,match", [
++    ({"verdict": "REJECT"}, "PASS target requires an ACCEPT"),
++    ({"predicates": {"receipt_valid": False}}, "contradictory"),
++    ({"step": True}, "strict integer"), ({"issued_at": 1.0}, "strict integer"),
++    ({"target": {"version": 4, "digest": "b" * 64, "wal_head": "c" * 64, "wal_sequence": 3}}, "successor"),
++    ({"v": 2}, "version"),
++])
++def test_m2_malformed_bodies_cannot_be_signed(v, over, match):
++    with pytest.raises(m2.AttestationError, match=match):
++        m2.sign_attestation(v["key"], _body(**{"key_id": v["kid"], **over}))
++
++
++def test_m2_signature_unknown_key_and_tamper(v):
++    att = _att(v)
++    bad = copy.deepcopy(att)
++    bad["body"]["issued_at"] += 1
++    with pytest.raises(m2.AttestationError, match="signature"):
++        m2.verify_attestation(bad, v["ring"], expected=_expected(), now=T, max_age=60, max_skew=5)
++    other = m2.parse_keyring([_entry(Ed25519PrivateKey.generate())])
++    with pytest.raises(m2.AttestationError, match="not in the pinned keyring"):
++        m2.verify_attestation(att, other, expected=_expected(), now=T, max_age=60, max_skew=5)
++    with pytest.raises(m2.AttestationError, match="signature"):
++        m2.verify_attestation({**att, "signature": att["signature"].upper()}, v["ring"], expected=_expected(),
++                              now=T, max_age=60, max_skew=5)
++
++
++def test_m2_keyring_history_rules():
++    k = Ed25519PrivateKey.generate()
++    kid = key_id_of(_hex(k))
++    assert m2.key_validity(m2.parse_keyring([_entry(k, "RETIRED", 10, retired=100)]), kid, 50) == "VALID"
++    assert m2.key_validity(m2.parse_keyring([_entry(k, "RETIRED", 10, retired=100)]), kid, 100) == "INVALID"
++    ring = m2.parse_keyring([_entry(k, "REVOKED", 10, revoked=300, since=200)])
++    assert m2.key_validity(ring, kid, 150) == "VALID"
++    assert m2.key_validity(ring, kid, 200) == "SUSPENDED"
++    unknown_since = m2.parse_keyring([_entry(k, "REVOKED", 10, revoked=300)])
++    assert m2.key_validity(unknown_since, kid, 11) == "SUSPENDED"  # unknown compromise: since activation
++    assert m2.key_validity(ring, kid, 5) == "INVALID"
++
++
++@pytest.mark.parametrize("entry", [
++    lambda k: {**_entry(k), "status": "UNKNOWN"},
++    lambda k: {**_entry(k), "key_id": "ed25519:" + "0" * 32},
++    lambda k: {**_entry(k), "pubkey": _hex(k).upper()},
++    lambda k: {**_entry(k), "retired_at": 5},
++    lambda k: {**_entry(k, "REVOKED", revoked=None)},
++    lambda k: {**_entry(k), "activated_at": True},
++])
++def test_m2_keyring_is_parsed_strictly(entry):
++    with pytest.raises(m2.AttestationError):
++        m2.parse_keyring([entry(Ed25519PrivateKey.generate())])
++
++
++# --------------------------------------------------------------- Procedure V
++
++def _run(tmp_path, verifier=None):
++    world = make_world(tmp_path / "aios")
++    store = WalStateStore(str(tmp_path / "s.json"))
++    result = governed(world, Adapter(), store, **({"verifier": verifier} if verifier else {}))
++    client = AnchorClient.from_environment()
++    store_id = ea.load_store_identity(world["aios"])
++    ex = derive_execution_id(world["contract_id"], world["actor"])
++    record = client.call("read", store_id=store_id, execution_id=ex)["record"]
++    decision = ea.read_terminal_decision(world["aios"], ex)
++    return {"world": world, "result": result, "record": record, "decision": decision, "ns": client.namespace,
++            "store_id": store_id, "wal": list(store.wal.replay().records)}
++
++
++def _pv_att(run, key, kid, **over):
++    d, c = run["decision"], run["record"]["committed"]
++    prev = run["wal"][-1]["prev"]
++    bundle = {"receipts": ["r"], "issuer": "i"}
++    body = _body(CD=d["decision_core_digest"], ns=run["ns"], store=run["store_id"], EX=d["execution_id"],
++                 contract_id=d["contract_id"], permit_id=d["permit_id"], actor=d["actor"], step=d["step"],
++                 effect_ids=d["effect_ids"], evidence_digest=d["caller_verification"]["evidence_digest"],
++                 evidence_bundle_digest=evidence_bundle_digest(bundle),
++                 **{"from": {"counter": run["record"]["counter"] - 2, "version": c["version"] - 1,
++                             "wal_head": prev, "wal_sequence": c["wal_sequence"] - 1}},
++                 target={"version": c["version"], "digest": c["digest"], "wal_head": c["wal_head"],
++                         "wal_sequence": c["wal_sequence"]},
++                 key_id=kid, issued_at=c["prepared_at"])
++    body.update(over)
++    return m2.sign_attestation(key, body), bundle
++
++
++def _pv(run, att=None, bundle=None, ring=None, witnesses=None, modes=frozenset({"TEST"}), **over):
++    args = dict(record=run["record"], namespace=run["ns"], store_id=run["store_id"], decision=run["decision"],
++                wal_records=run["wal"], attestation=att, evidence_bundle=bundle, keyring=ring, witnesses=witnesses,
++                max_steps=1, max_age=60, max_skew=5, accepted_lifecycle_modes=modes)
++    args.update(over)
++    return procedure_v(**args)
++
++
++@pytest.fixture
++def passed(tmp_path, v):
++    run = _run(tmp_path)
++    assert run["result"]["status"] == "PASS"
++    att, bundle = _pv_att(run, v["key"], v["kid"])
++    return run, att, bundle
++
++
++def test_pv_governed_pass_when_everything_holds(passed, v):
++    run, att, bundle = passed
++    assert _pv(run, att, bundle, v["ring"])["result"] == "GOVERNED_PASS"
++
++
++def test_pv_pass_without_attestation_is_not_governed(passed):
++    run, _att, _bundle = passed
++    assert _pv(run)["result"] == "NOT_GOVERNED"
++
++
++def test_pv_production_has_no_approved_lifecycle_mode(passed, v):
++    run, att, bundle = passed
++    out = _pv(run, att, bundle, v["ring"], modes=None)
++    assert out["result"] == "BLOCKED" and "DR-15" in out["reasons"][0]
++
++
++@pytest.mark.parametrize("mutate,why", [
++    (lambda r, a, b: r["decision"].update(decided_at=r["decision"]["decided_at"] + 1), "anchored decision"),
++    (lambda r, a, b: r.update(decision=None), "missing"),
++    (lambda r, a, b: r["wal"].pop(), "committed head"),
++    (lambda r, a, b: r["wal"][-1].update(checksum="0" * 64), "chain"),
++    (lambda r, a, b: r["record"].update(pending={"x": 1}), "pending"),
++    (lambda r, a, b: b.update(receipts=["other"]), "evidence_bundle_digest"),
++    (lambda r, a, b: r.update(store_id="AS-" + "9" * 32), "store"),
++    (lambda r, a, b: r.update(ns="other-ns"), "ns"),
++])
++def test_pv_any_inconsistency_blocks(passed, v, mutate, why):
++    run, att, bundle = passed
++    run = copy.deepcopy(run)
++    bundle = copy.deepcopy(bundle)
++    mutate(run, att, bundle)
++    out = _pv(run, att, bundle, v["ring"])
++    assert out["result"] == "BLOCKED" and why in out["reasons"][0], out
++
++
++def test_pv_missing_bundle_or_keyring_blocks(passed, v):
++    run, att, bundle = passed
++    assert _pv(run, att, None, v["ring"])["result"] == "BLOCKED"
++    assert _pv(run, att, bundle, None)["result"] == "BLOCKED"
++
++
++def test_pv_attestation_signed_stale_blocks(passed, v):
++    run, _att, _b = passed
++    att, bundle = _pv_att(run, v["key"], v["kid"], issued_at=run["record"]["committed"]["prepared_at"] - 3600)
++    out = _pv(run, att, bundle, v["ring"])
++    assert out["result"] == "BLOCKED" and "fresh" in out["reasons"][0]
++
++
++def test_pv_compromised_key_needs_an_accept_witness_and_reject_is_permanent(passed, v):
++    run, att, bundle = passed
++    prepared = run["record"]["committed"]["prepared_at"]
++    new = Ed25519PrivateKey.generate()
++    ring = m2.parse_keyring([_entry(v["key"], "REVOKED", 0, revoked=prepared + 10, since=prepared - 1),
++                             _entry(new, "ACTIVE", 0)])
++    out = _pv(run, att, bundle, ring)
++    assert out["result"] == "BLOCKED" and "no ACCEPT witness" in out["reasons"][0]
++    d, c = run["decision"], run["record"]["committed"]
++    from core.anchor import digest
++    wbody = {"type": "AIOS_CALLER_REVERIFICATION", "v": 1, "EX": d["execution_id"], "ns": run["ns"],
++             "store": run["store_id"], "DD": digest(dict(d)), "CD": d["decision_core_digest"],
++             "committed_counter": run["record"]["counter"], "committed_version": c["version"], "prepared_at": prepared,
++             "original_key_id": v["kid"], "new_key_id": key_id_of(_hex(new)),
++             "evidence_bundle_digest": evidence_bundle_digest(bundle), "verdict": "ACCEPT", "issued_at": prepared + 20}
++    accept = sign_witness(new, wbody)
++    # the witness op increments the anchor counter; model that in the record PV reads
++    rec = dict(run["record"], counter=run["record"]["counter"] + 1)
++    assert _pv(run, att, bundle, ring, witnesses=[accept], record=rec)["result"] == "GOVERNED_PASS"
++    reject = sign_witness(new, dict(wbody, verdict="REJECT"))
++    rec2 = dict(run["record"], counter=run["record"]["counter"] + 2)
++    out = _pv(run, att, bundle, ring, witnesses=[accept, reject], record=rec2)
++    assert out["result"] == "BLOCKED" and "REJECTED" in out["reasons"][0]
++    self_witness = sign_witness(v["key"], dict(wbody, new_key_id=v["kid"]))
++    out = _pv(run, att, bundle, ring, witnesses=[self_witness], record=rec)
++    assert out["result"] == "BLOCKED"
++
++
++def test_pv_non_pass_terminal_is_reported_as_such(tmp_path, v):
++    run = _run(tmp_path, verifier=lambda r, s: {"verified": False, "evidence": "veto"})
++    assert _pv(run)["result"] == "TERMINAL_NON_PASS" and _pv(run)["status"] == "INCONCLUSIVE"
++
++
++def test_pv_projection_mismatch_blocks(passed, v):
++    run, att, bundle = passed
++    run = copy.deepcopy(run)
++    run["decision"]["history_digest"] = "0" * 64
++    run["decision"]["decision_core_digest"] = ea.decision_core_digest(run["decision"])
++    from core.anchor import digest
++    run["record"]["committed"]["terminal_decision_digest"] = digest(dict(run["decision"]))
++    out = _pv(run, att, bundle, v["ring"])
++    assert out["result"] == "BLOCKED" and "Pi" in out["reasons"][0], out
+diff --git a/tests/test_orchestrator.py b/tests/test_orchestrator.py
+index 5734b1d..69dca0b 100644
+--- a/tests/test_orchestrator.py
++++ b/tests/test_orchestrator.py
+@@ -59,7 +59,9 @@ def _fake_l6(monkeypatch, calls=None):
+     decisions = {}
+ 
+     def record_terminal_decision(aios_dir, *, execution_id, **fields):
+-        decisions.setdefault(execution_id, {"execution_id": execution_id, **fields})
++        from core.effect_authority import load_store_identity
++        decisions.setdefault(execution_id, {"execution_id": execution_id,
++                                            "store_id": load_store_identity(aios_dir), **fields})
+         return decisions[execution_id]
+ 
+     # D8b-A: the fake L6 also keeps the governed terminal decisions.
