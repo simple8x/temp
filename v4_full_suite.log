@@ -1,0 +1,287 @@
+TAP version 13
+# Subtest: runBatch: giữ thứ tự đầu vào dù xong theo thứ tự ngược
+ok 1 - runBatch: giữ thứ tự đầu vào dù xong theo thứ tự ngược
+  ---
+  duration_ms: 62.753092
+  type: 'test'
+  ...
+# Subtest: runBatch: phần tử lỗi (ném đồng bộ, reject) không ảnh hưởng phần tử khác
+ok 2 - runBatch: phần tử lỗi (ném đồng bộ, reject) không ảnh hưởng phần tử khác
+  ---
+  duration_ms: 6.297768
+  type: 'test'
+  ...
+# Subtest: runBatch: không vượt giới hạn song song và có dùng hết giới hạn
+ok 3 - runBatch: không vượt giới hạn song song và có dùng hết giới hạn
+  ---
+  duration_ms: 51.224271
+  type: 'test'
+  ...
+# Subtest: runBatch: limit không hợp lệ thì chạy hết song song; danh sách rỗng; huỷ thì không nhận việc mới
+ok 4 - runBatch: limit không hợp lệ thì chạy hết song song; danh sách rỗng; huỷ thì không nhận việc mới
+  ---
+  duration_ms: 11.330837
+  type: 'test'
+  ...
+# Subtest: read_files: đúng nội dung từng file, lỗi cô lập từng phần tử, giữ thứ tự, không lộ bí mật
+ok 5 - read_files: đúng nội dung từng file, lỗi cô lập từng phần tử, giữ thứ tự, không lộ bí mật
+  ---
+  duration_ms: 24.817754
+  type: 'test'
+  ...
+# Subtest: read_files: từ chối danh sách rỗng hoặc quá dài; tổng nội dung bị chặn
+ok 6 - read_files: từ chối danh sách rỗng hoặc quá dài; tổng nội dung bị chặn
+  ---
+  duration_ms: 11.49537
+  type: 'test'
+  ...
+# Subtest: tiết kiệm token: 1 lượt read_files so với 3 lượt read_file lần lượt
+ok 7 - tiết kiệm token: 1 lượt read_files so với 3 lượt read_file lần lượt
+  ---
+  duration_ms: 19.58554
+  type: 'test'
+  ...
+# Subtest: nhiều tool call độc lập trong một lượt: kết quả đúng id và đúng thứ tự, call lỗi không kéo call khác
+ok 8 - nhiều tool call độc lập trong một lượt: kết quả đúng id và đúng thứ tự, call lỗi không kéo call khác
+  ---
+  duration_ms: 8.336637
+  type: 'test'
+  ...
+# Subtest: rút gọn lịch sử: tắt mặc định; bật thì kết quả công cụ cũ được rút gọn, lượt mới nhất giữ nguyên
+ok 9 - rút gọn lịch sử: tắt mặc định; bật thì kết quả công cụ cũ được rút gọn, lượt mới nhất giữ nguyên
+  ---
+  duration_ms: 24.583244
+  type: 'test'
+  ...
+# Subtest: research: nhánh ném lỗi bị cô lập, nhánh khác vẫn xong, phát hiện theo thứ tự nhánh, tôn trọng OPENDUET_MAX_CONCURRENT
+ok 10 - research: nhánh ném lỗi bị cô lập, nhánh khác vẫn xong, phát hiện theo thứ tự nhánh, tôn trọng OPENDUET_MAX_CONCURRENT
+  ---
+  duration_ms: 83.337191
+  type: 'test'
+  ...
+# Subtest: stream SSE: dòng data cuối không có xuống dòng vẫn được xử lý (không retry tốn token)
+ok 11 - stream SSE: dòng data cuối không có xuống dòng vẫn được xử lý (không retry tốn token)
+  ---
+  duration_ms: 10.292586
+  type: 'test'
+  ...
+# Subtest: luồng chính: plan thật, reviewer thấy file mới, merge xong
+ok 12 - luồng chính: plan thật, reviewer thấy file mới, merge xong
+  ---
+  duration_ms: 474.346736
+  type: 'test'
+  ...
+# Subtest: merge không được mất code khi commit lỗi
+ok 13 - merge không được mất code khi commit lỗi
+  ---
+  duration_ms: 399.111423
+  type: 'test'
+  ...
+# Subtest: merge xung đột: huỷ sạch, giữ nhánh; sai nhánh: từ chối
+ok 14 - merge xung đột: huỷ sạch, giữ nhánh; sai nhánh: từ chối
+  ---
+  duration_ms: 571.282795
+  type: 'test'
+  ...
+# Subtest: agent tự commit rồi sửa tiếp: diff phải đủ cả hai
+ok 15 - agent tự commit rồi sửa tiếp: diff phải đủ cả hai
+  ---
+  duration_ms: 376.209595
+  type: 'test'
+  ...
+# Subtest: cwd là thư mục con: agent chạy đúng thư mục con của worktree
+ok 16 - cwd là thư mục con: agent chạy đúng thư mục con của worktree
+  ---
+  duration_ms: 383.250678
+  type: 'test'
+  ...
+# Subtest: test chết vì signal phải là FAIL
+ok 17 - test chết vì signal phải là FAIL
+  ---
+  duration_ms: 286.455188
+  type: 'test'
+  ...
+# Subtest: planner lỗi, không đổi file, repo chưa có commit
+ok 18 - planner lỗi, không đổi file, repo chưa có commit
+  ---
+  duration_ms: 486.714853
+  type: 'test'
+  ...
+# Subtest: đường dẫn repo sai không được rơi về thư mục server
+ok 19 - đường dẫn repo sai không được rơi về thư mục server
+  ---
+  duration_ms: 2717.815315
+  type: 'test'
+  ...
+# Subtest: Dừng / tắt server phải diệt cả tiến trình con; khởi động lại không kẹt run
+ok 20 - Dừng / tắt server phải diệt cả tiến trình con; khởi động lại không kẹt run
+  ---
+  duration_ms: 559.775028
+  type: 'test'
+  ...
+# Subtest: request dị dạng không làm sập server
+ok 21 - request dị dạng không làm sập server
+  ---
+  duration_ms: 295.110173
+  type: 'test'
+  ...
+# Subtest: không vào được nếu thiếu PIN, kể cả qua reverse proxy trên loopback
+ok 22 - không vào được nếu thiếu PIN, kể cả qua reverse proxy trên loopback
+  ---
+  duration_ms: 186.107026
+  type: 'test'
+  ...
+# Subtest: giới hạn đăng nhập sai; OPENDUET_PIN luôn có hiệu lực và thu hồi phiên cũ
+ok 23 - giới hạn đăng nhập sai; OPENDUET_PIN luôn có hiệu lực và thu hồi phiên cũ
+  ---
+  duration_ms: 185.829489
+  type: 'test'
+  ...
+# Subtest: UTF-8 bị cắt giữa chunk; state.json hỏng được sao lưu
+ok 24 - UTF-8 bị cắt giữa chunk; state.json hỏng được sao lưu
+  ---
+  duration_ms: 416.819281
+  type: 'test'
+  ...
+# Subtest: xoá kênh còn nhánh chờ merge bị chặn
+ok 25 - xoá kênh còn nhánh chờ merge bị chặn
+  ---
+  duration_ms: 410.898394
+  type: 'test'
+  ...
+# Subtest: lịch nền: không chạy chồng, browse thiếu URL bị từ chối, persona tới được agent
+ok 26 - lịch nền: không chạy chồng, browse thiếu URL bị từ chối, persona tới được agent
+  ---
+  duration_ms: 524.405386
+  type: 'test'
+  ...
+# Subtest: trình duyệt Dot: chạy song song, không lộ mật khẩu, lỗi có trạng thái, dọn phiên
+ok 27 - trình duyệt Dot: chạy song song, không lộ mật khẩu, lỗi có trạng thái, dọn phiên # SKIP cần Playwright và OPENDUET_BROWSER_PATH
+  ---
+  duration_ms: 0.147604
+  type: 'test'
+  ...
+# Subtest: API openai: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+ok 28 - API openai: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+  ---
+  duration_ms: 1496.34417
+  type: 'test'
+  ...
+# Subtest: API anthropic: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+ok 29 - API anthropic: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+  ---
+  duration_ms: 1578.769011
+  type: 'test'
+  ...
+# Subtest: API gemini: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+ok 30 - API gemini: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+  ---
+  duration_ms: 1490.190446
+  type: 'test'
+  ...
+# Subtest: API openrouter: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+ok 31 - API openrouter: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+  ---
+  duration_ms: 1497.013045
+  type: 'test'
+  ...
+# Subtest: API ollama: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+ok 32 - API ollama: trọn pipeline, tool bị giới hạn trong repo, thử lại khi 429, giữ chữ ký
+  ---
+  duration_ms: 1521.196948
+  type: 'test'
+  ...
+# Subtest: API: kiểm tra cấu hình, trần lượt gọi, Dừng, key sai không lộ, key đang dùng không xoá được
+ok 33 - API: kiểm tra cấu hình, trần lượt gọi, Dừng, key sai không lộ, key đang dùng không xoá được
+  ---
+  duration_ms: 1364.556678
+  type: 'test'
+  ...
+# Subtest: chạy tiếp: giữ kế hoạch và nhánh, dùng ghi chú + cấu hình mới
+ok 34 - chạy tiếp: giữ kế hoạch và nhánh, dùng ghi chú + cấu hình mới
+  ---
+  duration_ms: 605.682243
+  type: 'test'
+  ...
+# Subtest: /ask chỉ đọc và nhớ lượt trước; /fix bỏ Planner; sửa thẳng thư mục gốc phải duyệt
+ok 35 - /ask chỉ đọc và nhớ lượt trước; /fix bỏ Planner; sửa thẳng thư mục gốc phải duyệt
+  ---
+  duration_ms: 554.143283
+  type: 'test'
+  ...
+# Subtest: ngân sách token ngày: dừng giữa bước, hoãn lịch, nâng mức rồi chạy tiếp
+ok 36 - ngân sách token ngày: dừng giữa bước, hoãn lịch, nâng mức rồi chạy tiếp
+  ---
+  duration_ms: 1666.142285
+  type: 'test'
+  ...
+# Subtest: tiến trình con không nhận biến OPENDUET_*
+ok 37 - tiến trình con không nhận biến OPENDUET_*
+  ---
+  duration_ms: 365.421113
+  type: 'test'
+  ...
+# Subtest: sandbox: test, agent và git hook không đọc được key/PIN, không sửa được server
+ok 38 - sandbox: test, agent và git hook không đọc được key/PIN, không sửa được server # SKIP cần bubblewrap
+  ---
+  duration_ms: 0.151179
+  type: 'test'
+  ...
+# Subtest: setupCmd, góp ý sau review, quay về điểm khôi phục
+ok 39 - setupCmd, góp ý sau review, quay về điểm khôi phục
+  ---
+  duration_ms: 642.859571
+  type: 'test'
+  ...
+# Subtest: tạo PR: push nhánh, gọi gh, dọn worktree; lỗi thì giữ nguyên
+ok 40 - tạo PR: push nhánh, gọi gh, dọn worktree; lỗi thì giữ nguyên
+  ---
+  duration_ms: 461.226753
+  type: 'test'
+  ...
+# Subtest: research: song song, nhiều vòng, nhánh lỗi không làm hỏng, chạy tiếp, tách khỏi repo
+ok 41 - research: song song, nhiều vòng, nhánh lỗi không làm hỏng, chạy tiếp, tách khỏi repo
+  ---
+  duration_ms: 2527.761061
+  type: 'test'
+  ...
+# Subtest: giới hạn số agent chạy cùng lúc; Dừng được cả bước đang xếp hàng
+ok 42 - giới hạn số agent chạy cùng lúc; Dừng được cả bước đang xếp hàng
+  ---
+  duration_ms: 1834.072423
+  type: 'test'
+  ...
+# Subtest: chống lãng phí: agent kẹt bị dừng, Fixer không sửa gì thì thôi; AGENTS.md tới được API; web search
+ok 43 - chống lãng phí: agent kẹt bị dừng, Fixer không sửa gì thì thôi; AGENTS.md tới được API; web search
+  ---
+  duration_ms: 1614.198855
+  type: 'test'
+  ...
+# Subtest: lịch hàng ngày chạy đúng một lần sau giờ hẹn
+ok 44 - lịch hàng ngày chạy đúng một lần sau giờ hẹn
+  ---
+  duration_ms: 0.899699
+  type: 'test'
+  ...
+# Subtest: CSRF: yêu cầu ghi từ trang khác (kể cả same-site cổng khác) bị chặn; client không phải trình duyệt vẫn dùng được
+ok 45 - CSRF: yêu cầu ghi từ trang khác (kể cả same-site cổng khác) bị chặn; client không phải trình duyệt vẫn dùng được
+  ---
+  duration_ms: 99.926779
+  type: 'test'
+  ...
+# Subtest: body quá lớn: trả 413 và đóng kết nối thay vì đọc tiếp mãi
+ok 46 - body quá lớn: trả 413 và đóng kết nối thay vì đọc tiếp mãi
+  ---
+  duration_ms: 94.050992
+  type: 'test'
+  ...
+1..46
+# tests 46
+# suites 0
+# pass 44
+# fail 0
+# cancelled 0
+# skipped 2
+# todo 0
+# duration_ms 35998.800846
+exit=0
